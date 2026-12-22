@@ -58,28 +58,19 @@ adb shell settings put secure enabled_accessibility_services app.qingyi/app.qing
 sleep 3
 adb shell settings get secure enabled_accessibility_services > test-output/a11y-setting.txt || true
 adb shell dumpsys accessibility > test-output/accessibility.txt || true
-# UI enable fallback (restricted settings may clear the setting)
-adb shell am start -n app.qingyi/.MainActivity; sleep 3
-tap_text "无障碍设置" || adb shell input tap 540 1970
-sleep 3; shot 00-a11y-settings; dump 00-a11y-settings
-tap_any "Installed apps" "已安装的应用" "Installed services" || true
-sleep 2; shot 00b-a11y-list; dump 00b-a11y-list
-tap_any "轻译验证版" "OverlayService" "qingyi" || true
-sleep 2; shot 00c-a11y-detail; dump 00c-a11y-detail
-tap_any "Use 轻译验证版" "Use service" "使用" "Off" || true
-sleep 2; shot 00d-a11y-toggle; dump 00d-a11y-toggle
-tap_any "Allow" "OK" "允许" "Turn on" || true
-sleep 2; shot 00e-a11y-allowed; dump 00e-a11y-allowed
-adb shell input keyevent 4; sleep 1; adb shell input keyevent 4; sleep 1
-adb shell dumpsys accessibility > test-output/accessibility2.txt || true
 
 # 3) open main, tap start test (scroll until visible)
 adb shell am start -n app.qingyi/.MainActivity; sleep 4
 shot 01-launch; dump 01-launch
-tap_text "开始测试" || true
-sleep 2; shot 01b-after-tap; dump 01b-after-tap
-# fallback direct tap on button center from dump bounds [48,2034][1032,2160]
-if grep -q "开始测试" test-output/01b-after-tap.xml; then adb shell input tap 540 2097; fi
+for i in 1 2 3 4 5 6; do
+  adb shell input tap 540 2097; sleep 3
+  dump 01b-after-tap
+  if grep -qi "Start now" test-output/01b-after-tap.xml; then break; fi
+  adb shell settings put secure accessibility_enabled 1
+  adb shell settings put secure enabled_accessibility_services app.qingyi/app.qingyi.OverlayService
+  sleep 3
+done
+shot 01b-after-tap
 sleep 3; shot 02-projection-dialog; dump 02-projection-dialog
 
 # 4) MediaProjection dialog: choose single app, pick qingyi, start
@@ -99,6 +90,7 @@ tap_any "Start now" "Start recording" || true
 sleep 2
 
 # 5) open English test page (same app, so single-app capture sees it; overlay not captured)
+tap_any "Wait" "Close app" || true
 adb shell am start -n app.qingyi/.TestPageActivity
 sleep 8
 shot 07-english-page; dump 07-english-page
