@@ -11,16 +11,22 @@ import kotlin.math.abs
 
 private val clipped = java.util.Collections.synchronizedSet(HashSet<Int>())
 class Label(private val box: Rect, private val zh: String?, private val look: Style, private val size: Float, private val maxRight: Int) {
+    companion object { private val layouts = java.util.Collections.synchronizedMap(object : LinkedHashMap<String, Pair<StaticLayout, Int>>(256, 0.75f, true) {
+        override fun removeEldestEntry(e: MutableMap.MutableEntry<String, Pair<StaticLayout, Int>>) = size > 512 }) }
     fun draw(c: Canvas) {
         val text = zh ?: return
+        val cacheKey = text + "|" + box.width() + "|" + box.height() + "|" + size + "|" + (maxRight - box.left) + "|" + look.ink + "|" + look.bold
+        val cached = layouts[cacheKey]
+        val layout: StaticLayout; val width: Int
+        if (cached != null) { layout = cached.first; width = cached.second } else {
         val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { color = look.ink; isFakeBoldText = look.bold; textSize = size }
-        // 放不下时：先向右借空白，再收行距，最后才缩字（不低于 80%）
-        val width = maxOf(box.width(), minOf(maxRight - box.left, paint.measureText(text).toInt() + 2))
+        width = maxOf(box.width(), minOf(maxRight - box.left, paint.measureText(text).toInt() + 2))
         fun build(spacing: Float) = StaticLayout.Builder.obtain(text, 0, text.length, paint, maxOf(1, width))
             .setIncludePad(false).setLineSpacing(0f, spacing).build()
-        var layout = build(1.1f)
-        if (layout.height > box.height() + 6) layout = build(1.0f)
-        while (layout.height > box.height() + 6 && paint.textSize > size * 0.8f) { paint.textSize -= 1f; layout = build(1.0f) }
+        var built = build(1.1f)
+        if (built.height > box.height() + 6) built = build(1.0f)
+        while (built.height > box.height() + 6 && paint.textSize > size * 0.8f) { paint.textSize -= 1f; built = build(1.0f) }
+        layout = built; layouts[cacheKey] = layout to width }
         // 遮罩略外扩盖住残笔；左侧只扩 2px，避免压到图标
         c.drawRect(box.left - 2f, box.top - 5f, maxOf(box.right, box.left + width) + 4f,
             maxOf(box.bottom, box.top + layout.height) + 5f, Paint().apply { color = look.paper })
@@ -32,7 +38,7 @@ class Frame(val bitmap: Bitmap, val width: Int, val time: Long, val labels: List
 
 /** 所有状态只在采集线程读写。每一帧都在当前画面里重新定位文字块。 */
 class Analyzer(private val app: Context, private val io: Handler, private val emit: (Frame) -> Unit) {
-    private class Item(val key: String, val text: String, val box: Rect, val sig: IntArray, val style: Style, val line: Float, val room: Int) { var error = 0f }
+    private class Item(val key: String, val text: String, val box: Rect, val sig: IntArray, val style: Style, val line: Float, val room: Int) { var error = 0f; var lostAt = 0L }
     private val ocr = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     private val translator = Translator(app) { io.post { publish(); schedule() } }
     private var items = listOf<Item>()
@@ -54,7 +60,14 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
         prepare(b)
         estimateShift(b.height)
         val start = System.nanoTime(); val before = items.size
-        items = items.filter { track(b, it) }
+        items = items.filter { item ->
+            if (track(b, item)) { item.lostAt = 0L; true }
+            else {
+                val now = System.currentTimeMillis()
+                if (item.lostAt == 0L) item.lostAt = now
+                if (now - item.lostAt < 250) { item.box.offset(0, shift); item.box.top in -item.box.height()..b.height } else false
+            }
+        }
         val kept = ArrayList<Item>()
         items.sortedBy { it.error }.forEach { n -> if (kept.none { overlap(it.box, n.box) }) kept.add(n) }
         items = kept
@@ -106,7 +119,7 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
         var fixed = 0
         ocr.process(InputImage.fromBitmap(shot, 0))
             .addOnSuccessListener({ io.post(it) }) { result ->
-                if (shot.width != last!!.width || shot.height != last!!.height) return@addOnSuccessListener
+                if (seq - at > 90 || shot.width != last!!.width || shot.height != last!!.height) return@addOnSuccessListener
                 val live = sums
                 sums = shotSums
                 val area = snap.content

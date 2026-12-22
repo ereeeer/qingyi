@@ -47,8 +47,8 @@ class Translator(c: Context, private val done: () -> Unit) {
     @Synchronized private fun pump() {
         if (dead || pool.isShutdown) return
         if ((engine != "mlkit" && !sp.getBoolean("agree", false)) || System.currentTimeMillis() < pauseUntil) return
-        while (running < 2) {
-            val batch = wanted.entries.filter { it.key !in flying }.take(8).map { it.key to it.value }
+        while (running < 3) {
+            val batch = wanted.entries.filter { it.key !in flying }.take(4).map { it.key to it.value }
             if (batch.isEmpty()) return
             batch.forEach { flying.add(it.first) }
             running++
@@ -89,7 +89,7 @@ class Translator(c: Context, private val done: () -> Unit) {
             }
             if (limited) pauseUntil = System.currentTimeMillis() + 3000
         }
-        if (!pool.isShutdown) pool.schedule({ pump() }, if (limited) 3100L else 200L, TimeUnit.MILLISECONDS)
+        if (!pool.isShutdown) pool.schedule({ pump() }, if (limited) 3100L else 50L, TimeUnit.MILLISECONDS)
         done()
     }
 
