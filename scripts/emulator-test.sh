@@ -35,6 +35,8 @@ step "accessibility enabled once; no uiautomator dump from here on"
 # main page blind taps (bounds from prior dump): 保存设置 540,1880 测试连接 540,2006
 adb shell am start -n app.qingyi/.MainActivity; sleep 4
 shot 01-launch
+# dismiss possible Pixel Launcher ANR (Wait at 320,1365); harmless tap+back if absent
+tap 320 1365; sleep 1; adb shell input keyevent BACK; sleep 1; shot 01b-after-anr-dismiss
 tap 540 1880; step "blind tap 保存设置"; sleep 2
 tap 540 2006; step "blind tap 测试连接"; sleep 8
 shot 01c-test-connection
