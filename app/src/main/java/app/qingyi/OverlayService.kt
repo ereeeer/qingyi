@@ -252,7 +252,9 @@ class OverlayService : AccessibilityService() {
             c.save()
             c.translate((appLeft - at[0]).toFloat(), (appTop - at[1]).toFloat())
             val src = Rect(0, 0, f.width, f.bitmap.height)
-            c.drawBitmap(f.bitmap, src, src, null)
+            // debug 整屏采集会把镜像位图又录回去形成反馈锁死旧帧；只画译文标签
+            val debuggable = (context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+            if (!debuggable) c.drawBitmap(f.bitmap, src, src, null)
             for (l in f.labels) l.draw(c)
             if (f !== drawnFrame) {
                 drawnFrame = f
