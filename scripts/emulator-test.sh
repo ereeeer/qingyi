@@ -61,10 +61,10 @@ adb shell dumpsys accessibility > test-output/accessibility.txt || true
 # 3) open main, tap start test (scroll until visible)
 adb shell am start -n app.qingyi/.MainActivity; sleep 4
 shot 01-launch; dump 01-launch
-for i in 1 2 3 4 5; do
-  if tap_text "开始测试"; then break; fi
-  adb shell input swipe 540 1700 540 700 300; sleep 1
-done
+tap_text "开始测试" || true
+sleep 2; shot 01b-after-tap; dump 01b-after-tap
+# fallback direct tap on button center from dump bounds [48,2034][1032,2160]
+if grep -q "开始测试" test-output/01b-after-tap.xml; then adb shell input tap 540 2097; fi
 sleep 3; shot 02-projection-dialog; dump 02-projection-dialog
 
 # 4) MediaProjection dialog: choose single app, pick qingyi, start
