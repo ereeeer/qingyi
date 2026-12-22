@@ -73,7 +73,12 @@ class OverlayService : AccessibilityService() {
             val autoSec = getSharedPreferences("s", MODE_PRIVATE).getInt("autoRecord", 0)
             if (debuggable && autoSec > 0) {
                 L.i("录屏", "debug自动录制将在6秒后开始，${autoSec}秒后停录并停止会话")
-                main.postDelayed({ if (recorder == null) toggleRecord() }, 6000)
+                val tryRec = object : Runnable { override fun run() {
+                    if (recorder != null) return
+                    if (mirror?.frame == null) { main.postDelayed(this, 5000); return }
+                    toggleRecord()
+                } }
+                main.postDelayed(tryRec, 6000)
                 main.postDelayed({ stopRecord(); onClose() }, autoSec * 1000L)
             }
         } catch (e: Exception) {
