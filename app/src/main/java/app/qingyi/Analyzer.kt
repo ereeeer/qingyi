@@ -29,7 +29,7 @@ class Label(private val box: Rect, private val zh: String?, private val look: St
         while (built.height > box.height() + 6 && paint.textSize > size * 0.8f) { paint.textSize -= 1f; built = build(1.0f) }
         layout = built; layouts[cacheKey] = layout to width }
         // 遮罩略外扩盖住残笔；左侧只扩 2px，避免压到图标
-        c.drawRect(box.left - 2f, box.top - 5f, maxOf(box.right, box.left + width) + 4f,
+        c.drawRect(box.left - 2f, box.top - 5f, maxOf(maxRight, box.left + width) + 4f,
             maxOf(box.bottom, box.top + layout.height) + 5f, Paint().apply { color = look.paper })
         val top = box.top + maxOf(0, (box.height() - layout.height) / 2)
         c.save(); c.translate(box.left.toFloat(), top.toFloat()); layout.draw(c); c.restore()
@@ -39,7 +39,7 @@ class Frame(val bitmap: Bitmap, val width: Int, val time: Long, val labels: List
 
 /** 所有状态只在采集线程读写。每一帧都在当前画面里重新定位文字块。 */
 class Analyzer(private val app: Context, private val io: Handler, private val emit: (Frame) -> Unit) {
-    private class Item(val key: String, val text: String, val box: Rect, val sig: IntArray, val style: Style, val line: Float, val room: Int) { var error = 0f; var lostAt = 0L }
+    private class Item(val key: String, val text: String, val box: Rect, val sig: IntArray, val style: Style, val line: Float, val room: Int) { var error = 0f; var lostAt = 0L; var tracked = true }
     private val ocr = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     private val translator = Translator(app) { io.post { publish(); schedule() } }
     private var items = listOf<Item>()
@@ -62,15 +62,17 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
         estimateShift(b.height)
         val start = System.nanoTime(); val before = items.size
         items = items.filter { item ->
-            if (track(b, item)) { item.lostAt = 0L; true }
+            if (track(b, item)) { item.lostAt = 0L; item.tracked = true; true }
             else {
+                item.tracked = false
                 val now = System.currentTimeMillis()
                 if (item.lostAt == 0L) item.lostAt = now
-                if (now - item.lostAt < 250) { item.box.offset(0, shift); item.box.top in -item.box.height()..b.height } else false
+                // 过期块不绘制（publish 只画 tracked），只短暂保留等重新锁定；位移大时直接清掉防残留错位
+                if (now - item.lostAt < 120 && abs(shift) <= 120) { item.box.offset(0, shift); item.box.top in -item.box.height()..b.height } else false
             }
         }
         val kept = ArrayList<Item>()
-        items.sortedBy { it.error }.forEach { n -> if (kept.none { overlap(it.box, n.box) }) kept.add(n) }
+        items.sortedBy { it.error }.forEach { n -> if (kept.none { it.key == n.key || overlap(it.box, n.box) }) kept.add(n) }
         items = kept
         frames++; lost += before - items.size; trackNs += System.nanoTime() - start
         if (t - since > 2_000_000_000L) {
@@ -95,7 +97,7 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
             if (b.getPixel(x, y) and 0xF0F0F0 != 0) black = false
         val sizes = tiers(items.map { it.line })
         val scale = app.getSharedPreferences("s", 0).getInt("scale", 100) / 100f
-        val labels = items.map {
+        val labels = items.filter { it.tracked }.map {
             // 同一行右侧有别的文字块时不越过它
             val next = items.filter { o -> o !== it && o.box.left >= it.box.right && o.box.top < it.box.bottom && o.box.bottom > it.box.top }.minOfOrNull { o -> o.box.left - 8 }
             Label(Rect(it.box), translator.cache[it.key], it.style, sizes(it.line) * scale, minOf(it.box.right + it.room, next ?: width))
@@ -245,7 +247,8 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                 var diff = 0L
                 var y = h / 5
                 while (y < h * 4 / 5) { val o = y - d; if (o in 0 until h) diff += abs(now[y] - profile[o]); y += 6 }
-                if (diff < best || (diff == best && abs(d) < abs(shift))) { best = diff; shift = d }
+                val score = diff + abs(d) * 300L
+                if (score < best) { best = score; shift = d }
             }
         }
         profile = now
@@ -256,11 +259,12 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
     private fun track(b: Bitmap, it: Item): Boolean {
         val r = it.box
         if (r.right > b.width) return false
-        val lo = maxOf(0, r.top - 600)
-        val hi = minOf(b.height, r.bottom + 600)
+        val hint0 = r.top + shift
+        val lo = maxOf(0, hint0 - 90)
+        val hi = minOf(b.height, hint0 + r.height() + 90)
         if (hi - lo < r.height()) return false
         val limit = it.sig.size * ((r.width() + 3) / 4) * 8
-        var best = limit
+        var best = (limit * 0.6).toInt()
         var bestTop = -1
         fun test(top: Int) {
             if (top < lo || top + it.sig.size > hi) return
@@ -271,8 +275,8 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
         }
         // 先试原位置（固定栏）和整屏位移处，都不像再向两侧搜索
         val hint = r.top + shift
-        test(r.top); test(hint)
-        if (best > limit / 8) for (d in 1..600) { test(hint - d); test(hint + d) }
+        test(hint); if (r.top < 300) test(r.top)
+        if (best > limit / 8) for (d in 1..90) { test(hint - d); test(hint + d) }
         it.error = best.toFloat() / limit
         if (bestTop < 0) return false
         r.offsetTo(r.left, bestTop)
