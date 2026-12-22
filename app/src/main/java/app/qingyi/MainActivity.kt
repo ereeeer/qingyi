@@ -59,7 +59,7 @@ class MainActivity : Activity() {
             setOnClickListener {
                 if (!sp.getBoolean("agree", false) && sp.getString("engine", "edge") != "mlkit") Toast.makeText(context, "请先勾选同意并保存", Toast.LENGTH_SHORT).show()
                 else if (OverlayService.instance == null) Toast.makeText(context, "请先开启无障碍服务", Toast.LENGTH_SHORT).show()
-                else startActivityForResult(getSystemService(MediaProjectionManager::class.java).createScreenCaptureIntent(), 1)
+                else startActivityForResult(getSystemService(MediaProjectionManager::class.java).createScreenCaptureIntent(android.media.projection.MediaProjectionConfig.createConfigForUserChoice()), 1)
             } })
         setContentView(ScrollView(this).apply { addView(box) })
     }
