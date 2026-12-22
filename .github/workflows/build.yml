@@ -1,0 +1,25 @@
+name: build-and-auto-test
+on: [push, workflow_dispatch]
+jobs:
+  apk-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.11.1' }
+      - run: gradle :app:assembleDebug --stacktrace
+      - uses: actions/upload-artifact@v4
+        with: { name: qingyi-apk, path: app/build/outputs/apk/debug/*.apk }
+      - name: Emulator auto install swipe record
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          script: bash scripts/emulator-test.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: qingyi-test-output, path: test-output/ }
