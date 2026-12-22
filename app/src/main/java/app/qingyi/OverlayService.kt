@@ -216,7 +216,13 @@ class OverlayService : AccessibilityService() {
 
     fun passwordFocused() = runCatching { rootInActiveWindow?.findFocus(android.view.accessibility.AccessibilityNodeInfo.FOCUS_INPUT)?.isPassword == true }.getOrDefault(false)
 
-    fun submit(f: Frame) { mirror?.let { it.frame = f; it.apply() } }
+    fun submit(f: Frame) { mirror?.let { it.frame = f; it.apply() }
+        val debuggable = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        if (debuggable && recorder == null && getSharedPreferences("s", MODE_PRIVATE).getInt("autoRecord", 0) > 0) {
+            L.i("录屏", "debug首帧上屏，自动开始录制 帧#${f.seq}")
+            toggleRecord()
+        }
+    }
 
     inner class Mirror(c: Context) : View(c) {
         var frame: Frame? = null
