@@ -1,0 +1,8 @@
+signing/
+*.p12
+*.keystore
+local.properties
+build/
+app/build/
+.gradle/
+test-output/
