@@ -16,7 +16,10 @@ class OverlayService : AccessibilityService() {
     private var mirror: Mirror? = null
     private var close: Button? = null
     private var rec: Button? = null
-    private var recorder: Recorder? = null
+    @Volatile private var recorder: Recorder? = null
+    @Volatile private var lastFrame: Frame? = null
+    private val recThread = HandlerThread("recorder").apply { start() }
+    private val recHandler = Handler(recThread.looper)
     @Volatile var unstable = false
     private var skipStat = false
     @Volatile var shade = false
@@ -40,7 +43,8 @@ class OverlayService : AccessibilityService() {
     override fun onServiceConnected() { instance = this; L.i("无障碍", "已连接") }
     override fun onInterrupt() {}
     override fun onDestroy() { hide(); instance = null }
-    override fun onAccessibilityEvent(e: AccessibilityEvent?) { refresh() }
+    private var lastRefresh = 0L
+    override fun onAccessibilityEvent(e: AccessibilityEvent?) { val now = SystemClock.uptimeMillis(); if (now - lastRefresh > 200) { lastRefresh = now; refresh() } }
 
     private fun params(w: Int, h: Int, extra: Int) = WindowManager.LayoutParams(w, h,
         WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
@@ -67,12 +71,12 @@ class OverlayService : AccessibilityService() {
     }
 
     private val tick = object : Runnable {
-        override fun run() { if (recorder != null) { mirror?.frame?.let { recorder?.add(it) }; mirror?.invalidate(); main.postDelayed(this, 100) } }
+        override fun run() { if (recorder != null) { lastFrame?.let { recorder?.add(it) }; recHandler.postDelayed(this, 33) } }
     }
     private var autoDone = false
     private fun startRecord(f: Frame): Boolean {
         if (recorder != null) return true
-        return try { recorder = Recorder(this, f.width, f.bitmap.height); rec?.text = "停录"; main.post(tick); true }
+        return try { recorder = Recorder(this, f.width, f.bitmap.height); rec?.text = "停录"; recHandler.post(tick); true }
         catch (e: Exception) { L.e("录屏启动", e); android.widget.Toast.makeText(this, "无法开始录制", 1).show(); false }
     }
     private fun toggleRecord() {
@@ -83,7 +87,7 @@ class OverlayService : AccessibilityService() {
     private fun stopRecord() {
         val r = recorder ?: return
         recorder = null; rec?.text = "录制"
-        android.widget.Toast.makeText(this, r.stop(), 1).show()
+        recHandler.post { val msg = r.stop(); main.post { android.widget.Toast.makeText(this, msg, 1).show() } }
     }
 
     fun hide() {
@@ -156,7 +160,7 @@ class OverlayService : AccessibilityService() {
             if (startRecord(f)) { autoDone = true; L.i("录屏", "自动录制 ${secs} 秒，译文 ${f.labels.count { it.hasText }} 块")
                 main.postDelayed({ stopRecord() }, secs * 1000L) }
         }
-        recorder?.add(f)
+        lastFrame = f
     }
 
     inner class Mirror(c: Context) : View(c) {
@@ -174,8 +178,6 @@ class OverlayService : AccessibilityService() {
             if (f.time != drawn) { drawn = f.time; if (skipStat) skipStat = false else L.draw((System.nanoTime() - f.time) / 1e6f) }
             c.save()
             c.translate((appLeft - at[0]).toFloat(), (appTop - at[1]).toFloat())
-            val src = Rect(0, 0, f.width, f.bitmap.height)
-            c.drawBitmap(f.bitmap, src, src, null)
             for (l in f.labels) l.draw(c)
             c.restore()
             c.drawRect(40f, 80f, 64f, 104f, Paint().apply { color = Color.MAGENTA })

@@ -60,6 +60,7 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
         last = b; width = w; time = t; seq++
         prepare(b)
         estimateShift(b.height)
+        if (abs(shift) > 180) items = emptyList() // 快滑位移不可靠：清旧块等无障碍重新锁定，宁缺勿错位
         val start = System.nanoTime(); val before = items.size
         items = items.filter { item ->
             if (track(b, item)) { item.lostAt = 0L; item.tracked = true; true }
@@ -120,6 +121,23 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
         service.snapshot { snap -> io.post {
         if (closed) return@post
         var fixed = 0
+        // 无障碍优先：系统给的文字+坐标是权威位置，不靠签名猜跟踪；够多就整表替换，杜绝残留错位
+        val a11y = snap.texts.mapNotNull { (r0, t0) ->
+            val t = t0.replace('\n', ' ').trim()
+            if (t.count { it in 'a'..'z' || it in 'A'..'Z' } < 3) return@mapNotNull null
+            val r = Rect(r0); if (!r.intersect(0, 0, width, shot.height) || r.height() < 20 || r.width() < 40) return@mapNotNull null
+            if (r.top <= 3 && r.height() < 200) return@mapNotNull null
+            var key = t.lowercase().filter { it.isLetterOrDigit() }
+            (items.map { it.key } + translator.cache.keys).firstOrNull { similar(it, key) }?.let { key = it }
+            val style = Style.sample(shot, r)
+            Item(key, t, r, signature(r), style, 64f, Style.room(shot, r, width, style.paper))
+        }.distinctBy { it.key }.sortedBy { it.box.top }
+        if (a11y.size >= 3) {
+            items = a11y
+            translator.request(a11y.associate { it.key to it.text })
+            L.i("无障碍锁定", "段 ${a11y.size}，已译 ${a11y.count { translator.cache.containsKey(it.key) }}")
+            busy = false; shot.recycle(); publish(); schedule(); return@post
+        }
         ocr.process(InputImage.fromBitmap(shot, 0))
             .addOnSuccessListener({ io.post(it) }) { result ->
                 if (seq - at > 90 || shot.width != last!!.width || shot.height != last!!.height) return@addOnSuccessListener
@@ -229,12 +247,12 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
     private fun prepare(b: Bitmap) {
         cols = b.width / 4 + 1
         if (sums.size != cols * b.height) sums = IntArray(cols * b.height)
-        val row = IntArray(b.width)
+        val px = IntArray(b.width * b.height)
+        b.getPixels(px, 0, b.width, 0, 0, b.width, b.height)
         for (y in 0 until b.height) {
-            b.getPixels(row, 0, b.width, 0, y, b.width, 1)
-            var s = 0; var k = y * cols
+            var s = 0; var k = y * cols; val base = y * b.width
             sums[k] = 0
-            for (x in 0 until b.width - 3 step 4) { s += (row[x] shr 8) and 255; sums[++k] = s }
+            for (x in 0 until b.width - 3 step 4) { s += (px[base + x] shr 8) and 255; sums[++k] = s }
         }
     }
     /** 比较前后两帧的整行亮度，估计整屏纵向位移。只用已发生的画面，不做预测。 */
@@ -243,10 +261,10 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
         shift = 0
         if (profile.size == h) {
             var best = Long.MAX_VALUE
-            for (d in -600..600 step 2) {
+            for (d in -600..600 step 4) {
                 var diff = 0L
                 var y = h / 5
-                while (y < h * 4 / 5) { val o = y - d; if (o in 0 until h) diff += abs(now[y] - profile[o]); y += 6 }
+                while (y < h * 4 / 5) { val o = y - d; if (o in 0 until h) diff += abs(now[y] - profile[o]); y += 12 }
                 val score = diff + abs(d) * 300L
                 if (score < best) { best = score; shift = d }
             }
