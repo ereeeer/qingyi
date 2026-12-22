@@ -1,22 +1,106 @@
 #!/usr/bin/env bash
-set -euxo pipefail
+set -uxo pipefail
 mkdir -p test-output
 APK=$(ls app/build/outputs/apk/debug/*.apk | head -1)
 adb wait-for-device
-adb install -r "$APK"
-adb shell am start -n app.qingyi/.MainActivity
-sleep 5
-adb exec-out screencap -p > test-output/01-launch.png
-adb shell screenrecord --time-limit 12 /sdcard/qingyi-test.mp4 &
+adb shell settings put global window_animation_scale 0
+adb shell settings put global transition_animation_scale 0
+adb shell settings put global animator_duration_scale 0
+adb install -r "$APK" || exit 1
+
+shot() { adb exec-out screencap -p > "test-output/$1.png" || true; }
+dump() { adb shell uiautomator dump /sdcard/window_dump.xml >/dev/null 2>&1; adb pull /sdcard/window_dump.xml "test-output/$1.xml" >/dev/null 2>&1 || true; }
+
+# tap first node whose text/content-desc contains $1 (case-insensitive); return 1 if absent
+tap_text() {
+  dump tap-tmp
+  python3 - "$1" <<'PY'
+import re,sys,subprocess
+want=sys.argv[1].lower()
+try: xml=open('test-output/tap-tmp.xml',encoding='utf-8',errors='ignore').read()
+except: sys.exit(1)
+for m in re.finditer(r'<node[^>]*>',xml):
+    n=m.group(0)
+    t=re.search(r'text="([^"]*)"',n); d=re.search(r'content-desc="([^"]*)"',n)
+    label=((t.group(1) if t else '')+' '+(d.group(1) if d else '')).lower()
+    if want in label:
+        b=re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"',n)
+        if b:
+            x=(int(b.group(1))+int(b.group(3)))//2; y=(int(b.group(2))+int(b.group(4)))//2
+            print(f"tap {want!r} at {x},{y} label={label!r}")
+            subprocess.run(['adb','shell','input','tap',str(x),str(y)])
+            sys.exit(0)
+print(f"not found: {want!r}")
+sys.exit(1)
+PY
+}
+tap_any() { for t in "$@"; do if tap_text "$t"; then return 0; fi; done; return 1; }
+
+# 1) enable accessibility service (overlay uses TYPE_ACCESSIBILITY_OVERLAY, no alert-window needed)
+adb shell settings put secure enabled_accessibility_services app.qingyi/app.qingyi.OverlayService
+adb shell settings put secure accessibility_enabled 1
+sleep 2
+
+# 2) preset prefs: agree + edge engine + log text
+adb shell am start -n app.qingyi/.MainActivity; sleep 4
+adb shell am force-stop app.qingyi; sleep 1
+adb shell "run-as app.qingyi mkdir -p shared_prefs"
+cat > /tmp/s.xml <<'EOF'
+<?xml version='1.0' encoding='utf-8' standalone='yes' ?>
+<map><string name="engine">edge</string><boolean name="agree" value="true" /><boolean name="logText" value="true" /><int name="scale" value="100" /></map>
+EOF
+adb push /tmp/s.xml /sdcard/s.xml >/dev/null
+adb shell "run-as app.qingyi cp /sdcard/s.xml shared_prefs/s.xml" || adb shell "cat /sdcard/s.xml | run-as app.qingyi sh -c 'cat > shared_prefs/s.xml'"
+adb shell settings put secure enabled_accessibility_services app.qingyi/app.qingyi.OverlayService
+adb shell settings put secure accessibility_enabled 1
+sleep 2
+adb shell dumpsys accessibility > test-output/accessibility.txt || true
+
+# 3) open main, tap start test (scroll until visible)
+adb shell am start -n app.qingyi/.MainActivity; sleep 4
+shot 01-launch; dump 01-launch
+for i in 1 2 3 4 5; do
+  if tap_text "开始测试"; then break; fi
+  adb shell input swipe 540 1700 540 700 300; sleep 1
+done
+sleep 3; shot 02-projection-dialog; dump 02-projection-dialog
+
+# 4) MediaProjection dialog: choose single app, pick qingyi, start
+# spinner may say Entire screen / A single app
+if tap_any "Entire screen" "整个屏幕"; then
+  sleep 2; shot 03-spinner; dump 03-spinner
+  tap_any "A single app" "Single app" "单个应用" || true
+  sleep 2
+fi
+shot 04-app-picker; dump 04-app-picker
+tap_any "轻译验证版" "English Test Page" "qingyi" || true
+sleep 2; shot 05-after-pick; dump 05-after-pick
+tap_any "Start now" "Start recording" "Start" "开始" || true
+sleep 3; shot 06-after-start; dump 06-after-start
+# some builds need a second confirm
+tap_any "Start now" "Start recording" || true
+sleep 2
+
+# 5) open English test page (same app, so single-app capture sees it; overlay not captured)
+adb shell am start -n app.qingyi/.TestPageActivity
+sleep 8
+shot 07-english-page; dump 07-english-page
+
+# 6) record slow scrolls
+adb shell screenrecord --time-limit 25 /sdcard/qingyi-test.mp4 &
 REC=$!
 sleep 1
-for i in 1 2 3 4; do adb shell input swipe 540 1800 540 600 350; sleep 1; done
-for i in 1 2; do adb shell input swipe 540 600 540 1800 350; sleep 1; done
-adb exec-out screencap -p > test-output/02-after-swipe.png
+for i in 1 2 3; do adb shell input swipe 540 1750 540 650 900; sleep 2; done
+shot 08-mid-scroll
+for i in 1 2; do adb shell input swipe 540 650 540 1750 900; sleep 2; done
+sleep 3
+shot 09-after-scroll
 wait $REC || true
 adb pull /sdcard/qingyi-test.mp4 test-output/ || true
+
 adb logcat -d > test-output/logcat.txt || true
+adb shell "run-as app.qingyi cat files/run.log" > test-output/qingyi-run.log 2>/dev/null || true
 adb shell dumpsys activity activities > test-output/activity.txt || true
-# Fail if app crashed
+ls -la test-output/
 if grep -q "FATAL EXCEPTION" test-output/logcat.txt && grep -A5 "FATAL EXCEPTION" test-output/logcat.txt | grep -q "app.qingyi"; then echo "Qingyi crashed"; exit 1; fi
 echo "AUTO_TEST_OK"
