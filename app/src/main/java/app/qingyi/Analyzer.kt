@@ -73,6 +73,7 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
     private var frames = 0; private var lostTrack = 0; private var lostOverlap = 0; private var holdCount = 0
     private var prepNs = 0L; private var trackNs = 0L; private var maxShift = 0; private var since = 0L
     private var skipShade = 0; private var skipUnstable = 0; private var skipBusy = 0; private var skipPwd = 0
+    private var ocrScale = 1f
     private var ocrDone = 0; private var ocrSumMs = 0L; private var ocrMaxMs = 0L
     private var totalFixed = 0; private var totalMiss = 0
     // 跟踪诊断：失跟块与重叠误删块的匹配误差分布、异常位移
@@ -227,12 +228,21 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
         }
         var fixed = 0
         val ocrBegan = System.currentTimeMillis()
-        ocr.process(InputImage.fromBitmap(shot, 0))
+        val scaleUsed = ocrScale
+        val ocrBmp = if (scaleUsed < 0.99f) Bitmap.createScaledBitmap(shot, maxOf(1,(shot.width*scaleUsed).toInt()), maxOf(1,(shot.height*scaleUsed).toInt()), true) else shot
+        ocr.process(InputImage.fromBitmap(ocrBmp, 0))
             .addOnSuccessListener({ io.post(it) }) { result ->
                 val ocrMs = System.currentTimeMillis() - ocrBegan
                 val totalMs = System.currentTimeMillis() - began
                 val lag = seq - at
                 ocrDone++; ocrSumMs += ocrMs; ocrMaxMs = maxOf(ocrMaxMs, ocrMs)
+                // 自适应降尺寸：真机 OCR ~120ms 不触发；模拟器慢时逐级降，缓解堵死
+                ocrScale = when { ocrMs > 15000 -> 0.35f; ocrMs > 4000 -> 0.5f; ocrMs > 1500 -> 0.7f; ocrMs < 600 && ocrScale < 1f -> minOf(1f, ocrScale + 0.15f); else -> ocrScale }
+                if (ocrScale != scaleUsed) L.i("识别", "#$id OCR耗时=${ocrMs}ms 输入缩放 $scaleUsed->$ocrScale")
+                if (result.text.contains("保存设置") || result.text.contains("开始测试") || result.text.contains("智谱")) {
+                    L.i("识别", "#$id 跳过：shot 是设置页旧帧，与快照时序不一致，不扫残留")
+                    return@addOnSuccessListener
+                }
                 if (shot.width != last!!.width || shot.height != last!!.height) {
                     L.i("识别", "#$id 尺寸变化丢弃结果 shot=${shot.width}x${shot.height} now=${last!!.width}x${last!!.height} 耗时=${totalMs}ms")
                     return@addOnSuccessListener
@@ -248,7 +258,8 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                 class L1(val text: String, val box: Rect, val style: Style)
                 val rows = result.textBlocks.flatMap { it.lines }.mapNotNull { l ->
                     rawLines++
-                    val b = l.boundingBox ?: run { dropTiny++; return@mapNotNull null }
+                    val rawBox = l.boundingBox ?: run { dropTiny++; return@mapNotNull null }
+                    val b = if (scaleUsed < 0.99f) Rect((rawBox.left/scaleUsed).toInt(), (rawBox.top/scaleUsed).toInt(), (rawBox.right/scaleUsed).toInt(), (rawBox.bottom/scaleUsed).toInt()) else rawBox
                     if (garbled(l.text)) {
                         dropGarbled++
                         if (garbledSamples.size < 2) garbledSamples.add(L.preview(l.text, 50))
@@ -260,7 +271,8 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                     if (!r.intersect(0, 0, width, shot.height) || r.height() < 8) { dropTiny++; return@mapNotNull null }
                     var t = l.text
                     val e = l.elements
-                    val a0 = e.getOrNull(0)?.boundingBox; val a1 = e.getOrNull(1)?.boundingBox
+                    fun scaledBox(r: Rect?) = if (r == null || scaleUsed >= 0.99f) r else Rect((r.left/scaleUsed).toInt(), (r.top/scaleUsed).toInt(), (r.right/scaleUsed).toInt(), (r.bottom/scaleUsed).toInt())
+                    val a0 = scaledBox(e.getOrNull(0)?.boundingBox); val a1 = scaledBox(e.getOrNull(1)?.boundingBox)
                     if (a0 != null && a1 != null && e[0].text.length <= 2 && a1.left - a0.right > a0.height() * 0.6f) {
                         r.left = a1.left; t = t.removePrefix(e[0].text).trim(); trimLead++
                     }
@@ -356,7 +368,8 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                 val lockSamples = ArrayList<String>(3)
                 val accepted = trackedNow.filter { n ->
                     val blockers = items.filter { Rect.intersects(it.box, n.box) }
-                    val ok = blockers.all { old -> !translator.cache.containsKey(old.key) || n.key.length > old.key.length * 1.4 }
+                    val ok = blockers.all { old -> !translator.cache.containsKey(old.key) || n.key.length > old.key.length * 1.4 ||
+                        !(similar(old.key, n.key) || old.key.contains(n.key) || n.key.contains(old.key)) }
                     if (!ok && lockSamples.size < 3) {
                         val old = blockers.firstOrNull { translator.cache.containsKey(it.key) && n.key.length <= it.key.length * 1.4 }
                         lockSamples.add("${n.box.toShortString()} 新=${L.preview(n.text, 30)} 被已译旧块锁住=${old?.let { L.preview(it.text, 30) } ?: "?"}")
@@ -401,7 +414,7 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                 publish()
             }
             .addOnFailureListener({ io.post(it) }) { L.e("识别失败", "扫描#$id", it) }
-            .addOnCompleteListener({ io.post(it) }) { busy = false; shot.recycle(); if (at != seq) schedule() }
+            .addOnCompleteListener({ io.post(it) }) { busy = false; if (ocrBmp !== shot) ocrBmp.recycle(); shot.recycle(); if (at != seq) schedule() }
         } }
     }
 
@@ -430,11 +443,11 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
             var lo = v[v.size / 4]; var hi = v[v.size * 3 / 4]
             if (hi < lo * 1.18f) { lo = v[v.size / 2]; hi = lo }
             val oldS = small; val oldL = large
-            if (abs(lo - small) > small * 0.08f) small = lo
-            if (abs(hi - large) > large * 0.08f) large = hi
+            if (abs(lo - small) > small * 0.12f) small = lo
+            if (abs(hi - large) > large * 0.12f) large = hi
             if (small != oldS || large != oldL) {
                 fun f(x: Float) = "%.1f".format(java.util.Locale.US, x)
-                val kind = if (oldS == 0f && oldL == 0f) "建立" else "变化(超过8%阈值)"
+                val kind = if (oldS == 0f && oldL == 0f) "建立" else "变化(超过12%阈值)"
                 L.i("字号档", "档位$kind：小档 ${f(oldS)}->${f(small)} 大档 ${f(oldL)}->${f(large)}，本帧行高 ${v.size} 个 四分位=${f(lo)}/${f(hi)} 行高范围=${f(v.first())}~${f(v.last())}")
             }
         }

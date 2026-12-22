@@ -22,7 +22,7 @@ adb shell am force-stop app.qingyi; sleep 1
 adb shell "run-as app.qingyi mkdir -p shared_prefs"
 cat > /tmp/s.xml <<'EOF'
 <?xml version='1.0' encoding='utf-8' standalone='yes' ?>
-<map><string name="engine">edge</string><boolean name="agree" value="true" /><boolean name="logText" value="true" /><int name="scale" value="100" /><int name="autoRecord" value="105" /><int name="recordDelaySec" value="45" /></map>
+<map><string name="engine">edge</string><boolean name="agree" value="true" /><boolean name="logText" value="true" /><int name="scale" value="100" /><int name="autoRecord" value="85" /><int name="recordDelaySec" value="40" /></map>
 EOF
 adb push /tmp/s.xml /sdcard/s.xml >/dev/null
 adb shell "run-as app.qingyi cp /sdcard/s.xml shared_prefs/s.xml" || adb shell "cat /sdcard/s.xml | run-as app.qingyi sh -c 'cat > shared_prefs/s.xml'"
@@ -87,8 +87,9 @@ adb shell input keyevent BACK; sleep 2
 step "interference: home and back"
 adb shell input keyevent HOME; sleep 2; shot 11-home
 adb shell am start -n app.qingyi/.TestPageActivity; sleep 6; shot 11-back
-step "wait for debug auto stop-record + stop session (~105s)"
-sleep 12; shot 12-after-auto-stop
+step "wait for debug auto stop-record + stop session (~85s)"
+for i in $(seq 1 18); do adb shell "run-as app.qingyi cat files/run.log" 2>/dev/null | grep -q "录屏.*结束" && break; sleep 5; done
+sleep 3; shot 12-after-auto-stop
 adb shell ls -la /sdcard/Movies/Qingyi/ > test-output/movies.txt || true
 v=$(adb shell ls -t /sdcard/Movies/Qingyi/ 2>/dev/null | tr -d '\r' | head -1); [ -n "$v" ] && adb pull "/sdcard/Movies/Qingyi/$v" test-output/qingyi-overlay.mp4 || true
 

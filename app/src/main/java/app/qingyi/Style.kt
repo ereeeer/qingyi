@@ -7,7 +7,7 @@ import kotlin.math.abs
 
 /** 原文的纸色、字色和粗细。取色思路移植自旧版：框内最多的颜色是纸色，字色取离纸色最远的核心笔画。 */
 class Style(val paper: Int, val ink: Int, val bold: Boolean, val lowContrast: Boolean = false) {
-    fun same(o: Style) = bold == o.bold && dist(ink, o.ink) < 70 && dist(paper, o.paper) < 40
+    fun same(o: Style) = bold == o.bold && dist(ink, o.ink) < 90 && dist(paper, o.paper) < 55
     fun diffDesc(prev: Style) = "粗:${prev.bold}->${bold},字差=${dist(ink, prev.ink)},纸差=${dist(paper, prev.paper)}"
 
     companion object {
@@ -41,7 +41,7 @@ class Style(val paper: Int, val ink: Int, val bold: Boolean, val lowContrast: Bo
                     else if (len > 0) { if (len < h / 2) { runs++; total += len }; len = 0 }
                 }
             }
-            return Style(paper, ink, runs > 0 && total.toFloat() / runs > h * 0.125f, low)
+            return Style(paper, ink, runs > 0 && total.toFloat() / runs > h * 0.16f, low)
         }
 
         /** 右侧连续空白的宽度；遇到图标、开关或箭头即停。 */
