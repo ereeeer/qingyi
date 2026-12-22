@@ -45,7 +45,7 @@ adb shell input keyevent BACK; sleep 1
 # scroll a little so 开始测试 is fully visible, then tap it
 adb shell input swipe 540 1800 540 1200 400; sleep 1
 shot 01d-before-start
-tap 540 2100; step "blind tap 开始测试"; sleep 4
+tap 540 2230; step "blind tap 开始测试"; sleep 4
 shot 02-projection-dialog
 # MediaProjection dialog: Start now at 854,1592 (emulator shows entire-screen dialog;
 # single-app choice is not offered here - noted in report, debug anti-self-record only logs)
