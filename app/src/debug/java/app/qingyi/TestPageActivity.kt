@@ -5,6 +5,7 @@ import android.widget.*
 class TestPageActivity : Activity() {
   override fun onCreate(b: Bundle?) {
     super.onCreate(b)
+    getSharedPreferences("s", MODE_PRIVATE).edit().putInt("autoRecord", 22).apply()
     val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(56, 120, 56, 80) }
     val paras = listOf(
       "The quick brown fox jumps over the lazy dog near the river bank.",

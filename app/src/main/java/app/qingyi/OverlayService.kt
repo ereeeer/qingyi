@@ -67,7 +67,7 @@ class OverlayService : AccessibilityService() {
     }
 
     private val tick = object : Runnable {
-        override fun run() { if (recorder != null) { mirror?.invalidate(); main.postDelayed(this, 100) } }
+        override fun run() { if (recorder != null) { mirror?.frame?.let { recorder?.add(it) }; mirror?.invalidate(); main.postDelayed(this, 100) } }
     }
     private var autoDone = false
     private fun startRecord(f: Frame): Boolean {

@@ -49,7 +49,7 @@ adb shell am force-stop app.qingyi; sleep 1
 adb shell "run-as app.qingyi mkdir -p shared_prefs"
 cat > /tmp/s.xml <<'EOF'
 <?xml version='1.0' encoding='utf-8' standalone='yes' ?>
-<map><string name="engine">edge</string><boolean name="agree" value="true" /><boolean name="logText" value="true" /><boolean name="testEntire" value="true" /><int name="scale" value="100" /><int name="autoRecord" value="30" /></map>
+<map><string name="engine">edge</string><boolean name="agree" value="true" /><boolean name="logText" value="true" /><boolean name="testEntire" value="true" /><int name="scale" value="100" /><int name="autoRecord" value="0" /></map>
 EOF
 adb push /tmp/s.xml /sdcard/s.xml >/dev/null
 adb shell "run-as app.qingyi cp /sdcard/s.xml shared_prefs/s.xml" || adb shell "cat /sdcard/s.xml | run-as app.qingyi sh -c 'cat > shared_prefs/s.xml'"
@@ -111,10 +111,9 @@ shot 09-after-scroll
 wait $REC || true
 adb pull /sdcard/qingyi-test.mp4 test-output/ || true
 # wait for built-in recorder to auto-stop and save
-for i in $(seq 1 12); do adb shell ls /sdcard/Movies/Qingyi/ 2>/dev/null | grep -q mp4 && break; sleep 3; done
-sleep 2
+sleep 20
 adb shell ls -la /sdcard/Movies/Qingyi/ > test-output/movies.txt || true
-for v in $(adb shell ls /sdcard/Movies/Qingyi/ 2>/dev/null | tr -d '\r'); do adb pull "/sdcard/Movies/Qingyi/$v" test-output/qingyi-overlay.mp4 || true; done
+v=$(adb shell ls -S /sdcard/Movies/Qingyi/ 2>/dev/null | tr -d '\r' | head -1); [ -n "$v" ] && adb pull "/sdcard/Movies/Qingyi/$v" test-output/qingyi-overlay.mp4 || true
 
 adb logcat -d > test-output/logcat.txt || true
 adb shell "run-as app.qingyi cat files/run.log" > test-output/qingyi-run.log 2>/dev/null || true
