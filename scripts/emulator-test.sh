@@ -19,11 +19,18 @@ import re,sys,subprocess
 want=sys.argv[1].lower()
 try: xml=open('test-output/tap-tmp.xml',encoding='utf-8',errors='ignore').read()
 except: sys.exit(1)
+nodes=[]
 for m in re.finditer(r'<node[^>]*>',xml):
     n=m.group(0)
     t=re.search(r'text="([^"]*)"',n); d=re.search(r'content-desc="([^"]*)"',n)
-    label=((t.group(1) if t else '')+' '+(d.group(1) if d else '')).lower()
-    if want in label:
+    label=((t.group(1) if t else '')+' '+(d.group(1) if d else '')).strip().lower()
+    score=0
+    if label==want: score=3
+    elif want in label and 'clickable="true"' in n: score=2
+    elif want in label: score=1
+    if score: nodes.append((-score,n,label))
+for _,n,label in sorted(nodes):
+    if True:
         b=re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"',n)
         if b:
             x=(int(b.group(1))+int(b.group(3)))//2; y=(int(b.group(2))+int(b.group(4)))//2
