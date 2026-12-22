@@ -6,8 +6,9 @@ import android.graphics.Rect
 import kotlin.math.abs
 
 /** 原文的纸色、字色和粗细。取色思路移植自旧版：框内最多的颜色是纸色，字色取离纸色最远的核心笔画。 */
-class Style(val paper: Int, val ink: Int, val bold: Boolean) {
+class Style(val paper: Int, val ink: Int, val bold: Boolean, val lowContrast: Boolean = false) {
     fun same(o: Style) = bold == o.bold && dist(ink, o.ink) < 70 && dist(paper, o.paper) < 40
+    fun diffDesc(prev: Style) = "粗:${prev.bold}->${bold},字差=${dist(ink, prev.ink)},纸差=${dist(paper, prev.paper)}"
 
     companion object {
         fun dist(a: Int, b: Int) = abs(Color.red(a) - Color.red(b)) + abs(Color.green(a) - Color.green(b)) + abs(Color.blue(a) - Color.blue(b))
@@ -29,7 +30,8 @@ class Style(val paper: Int, val ink: Int, val bold: Boolean) {
             var m = 0; var ir = 0; var ig = 0; var ib = 0
             for (i in px.indices step 2) if (dist(px[i], paper) >= far * 0.75f) { m++; ir += Color.red(px[i]); ig += Color.green(px[i]); ib += Color.blue(px[i]) }
             val dark = Color.red(paper) + Color.green(paper) + Color.blue(paper) > 384
-            val ink = if (m == 0 || far < 90) (if (dark) Color.BLACK else Color.WHITE) else Color.rgb(ir / m, ig / m, ib / m)
+            val low = m == 0 || far < 90
+            val ink = if (low) (if (dark) Color.BLACK else Color.WHITE) else Color.rgb(ir / m, ig / m, ib / m)
             // 平均笔画宽度相对行高判断粗体
             var runs = 0; var total = 0
             for (y in 0 until h step 2) {
@@ -39,7 +41,7 @@ class Style(val paper: Int, val ink: Int, val bold: Boolean) {
                     else if (len > 0) { if (len < h / 2) { runs++; total += len }; len = 0 }
                 }
             }
-            return Style(paper, ink, runs > 0 && total.toFloat() / runs > h * 0.125f)
+            return Style(paper, ink, runs > 0 && total.toFloat() / runs > h * 0.125f, low)
         }
 
         /** 右侧连续空白的宽度；遇到图标、开关或箭头即停。 */

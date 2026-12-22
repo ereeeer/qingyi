@@ -6,7 +6,7 @@ android {
   defaultConfig {
     applicationId 'app.qingyi'; minSdk 34; targetSdk 35
     versionCode(100 + ((System.getenv('GITHUB_RUN_NUMBER') ?: '1') as int))
-    versionName "0.13.${versionCode}"
+    versionName "0.14.${versionCode}"
   }
   signingConfigs { if (spFile.exists()) { fixed {
     storeFile rootProject.file('signing/qingyi.p12'); storeType 'pkcs12'

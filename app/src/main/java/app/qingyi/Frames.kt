@@ -11,10 +11,13 @@ object Frames {
 
     @Synchronized fun free(all: Array<Bitmap?>): Int {
         val used = listOf(latest, pending?.bitmap, shown, previous)
-        return all.indices.first { i -> all[i] == null || used.none { it === all[i] } }
+        return all.indices.firstOrNull { i -> all[i] == null || used.none { it === all[i] } } ?: -1
     }
     @Synchronized fun written(b: Bitmap) { latest = b }
-    @Synchronized fun offer(f: Frame) { pending = f }
+    /** 新帧覆盖了尚未被主线程取走绘制的 pending 帧的次数（渲染消费不及导致的丢帧）。 */
+    private var overwritten = 0
+    @Synchronized fun offer(f: Frame) { if (pending != null) overwritten++; pending = f }
+    @Synchronized fun takeOverwritten(): Int { val n = overwritten; overwritten = 0; return n }
     @Synchronized fun take(): Frame? {
         val f = pending ?: return null
         pending = null

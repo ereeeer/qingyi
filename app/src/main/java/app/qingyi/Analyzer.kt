@@ -3,6 +3,7 @@ package app.qingyi
 import android.content.Context
 import android.graphics.*
 import android.os.Handler
+import android.os.SystemClock
 import android.text.*
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
@@ -10,46 +11,51 @@ import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import kotlin.math.abs
 
 private val clipped = java.util.Collections.synchronizedSet(HashSet<Int>())
-class Label(private val box: Rect, private val zh: String?, private val look: Style, private val size: Float, private val maxRight: Int, private val edge: Int = 0) {
-    val hasText get() = !zh.isNullOrBlank()
-    companion object { private val layouts = java.util.Collections.synchronizedMap(object : LinkedHashMap<String, Pair<StaticLayout, Int>>(256, 0.75f, true) {
-        override fun removeEldestEntry(e: MutableMap.MutableEntry<String, Pair<StaticLayout, Int>>) = size > 512 }) }
+private val overflowCount = java.util.concurrent.atomic.AtomicInteger()
+class Label(
+    private val box: Rect,
+    private val zh: String?,
+    private val look: Style,
+    private val size: Float,
+    private val maxRight: Int,
+    internal val key: String = ""
+) {
+    val hasText get() = zh != null
+
     fun draw(c: Canvas) {
         val text = zh ?: return
-        val cacheKey = text + "|" + box.width() + "|" + box.height() + "|" + size + "|" + (maxRight - box.left) + "|" + look.ink + "|" + look.bold
-        val cached = layouts[cacheKey]
-        val layout: StaticLayout; val width: Int
-        if (cached != null) { layout = cached.first; width = cached.second } else {
         val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { color = look.ink; isFakeBoldText = look.bold; textSize = size }
-        width = maxOf(box.width(), minOf(maxRight - box.left, paint.measureText(text).toInt() + 2))
+        // 放不下时：先向右借空白，再收行距，最后才缩字（不低于 80%）
+        val width = maxOf(box.width(), minOf(maxRight - box.left, paint.measureText(text).toInt() + 2))
         fun build(spacing: Float) = StaticLayout.Builder.obtain(text, 0, text.length, paint, maxOf(1, width))
             .setIncludePad(false).setLineSpacing(0f, spacing).build()
-        var built = build(1.1f)
-        if (built.height > box.height() + 6) built = build(1.0f)
-        while (built.height > box.height() + 6 && paint.textSize > size * 0.8f) { paint.textSize -= 1f; built = build(1.0f) }
-        layout = built; layouts[cacheKey] = layout to width }
-        // 遮罩略外扩盖住残笔；左侧只扩 2px，避免压到图标
-        // 边缘半截段落（edge!=0）：遮罩与译文严格裁在可见切片内，不越界盖邻段、不露半截遮罩
-        c.save()
-        if (edge != 0) c.clipRect(box.left - 2, box.top, maxOf(maxRight, box.left + width) + 4, box.bottom)
-        c.drawRect(box.left - 2f, box.top - 5f, maxOf(maxRight, box.left + width) + 4f,
-            maxOf(box.bottom, box.top + layout.height) + 5f, Paint().apply { color = look.paper })
-        // 上边缘半截贴底、下边缘半截贴顶，露出的那部分与原文同侧对齐
-        val top = when {
-            edge < 0 -> box.bottom - layout.height
-            edge > 0 -> box.top
-            else -> box.top + maxOf(0, (box.height() - layout.height) / 2)
+        var layout = build(1.1f)
+        if (layout.height > box.height() + 6) layout = build(1.0f)
+        while (layout.height > box.height() + 6 && paint.textSize > size * 0.8f) { paint.textSize -= 1f; layout = build(1.0f) }
+        if (key.isNotEmpty() && layout.height > box.height() + 12) {
+            if (clipped.size > 2000) clipped.clear()
+            if (clipped.add(java.util.Objects.hash(key, box.width(), box.height()))) {
+                overflowCount.incrementAndGet()
+                val s0 = "%.1f".format(java.util.Locale.US, size)
+                val s1 = "%.1f".format(java.util.Locale.US, paint.textSize)
+                L.i("排版", "译文高度溢出 原框=${box.width()}x${box.height()}(右借=${width - box.width()}) 译高=${layout.height}(${layout.lineCount}行) 字号=$s0->$s1 ${L.preview(text, 40)}")
+            }
         }
-        c.translate(box.left.toFloat(), top.toFloat()); layout.draw(c); c.restore()
+        // 遮罩略外扩盖住残笔；左侧只扩 2px，避免压到图标
+        c.drawRect(box.left - 2f, box.top - 5f, maxOf(box.right, box.left + width) + 4f,
+            maxOf(box.bottom, box.top + layout.height) + 5f, Paint().apply { color = look.paper })
+        val top = box.top + maxOf(0, (box.height() - layout.height) / 2)
+        c.save(); c.translate(box.left.toFloat(), top.toFloat()); layout.draw(c); c.restore()
     }
 }
-class Frame(val bitmap: Bitmap, val width: Int, val time: Long, val labels: List<Label>, val black: Boolean)
+class Frame(val bitmap: Bitmap, val width: Int, val time: Long, val seq: Int, val labels: List<Label>, val black: Boolean)
 
 /** 所有状态只在采集线程读写。每一帧都在当前画面里重新定位文字块。 */
 class Analyzer(private val app: Context, private val io: Handler, private val emit: (Frame) -> Unit) {
-    private class Item(val key: String, val text: String, val box: Rect, val sig: IntArray, val style: Style, val line: Float, val room: Int, val edge: Int = 0) { var error = 0f; var lostAt = 0L; var tracked = true }
+    private class Item(val key: String, val text: String, val box: Rect, val sig: IntArray, val style: Style, val line: Float, val room: Int) { var error = 0f; var miss = 0 }
     private val ocr = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     private val translator = Translator(app) { io.post { publish(); schedule() } }
+    init { Translator.shown = translator }
     private var items = listOf<Item>()
     private var sums = IntArray(0); private var cols = 0
     private var profile = IntArray(0); private var shift = 0
@@ -57,39 +63,92 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
     private var width = 0
     private var time = 0L
     private var seq = 0
+    private var scanSeq = 0
     private var busy = false
+    private var unconfirmed = setOf<String>()
     private var closed = false
-    private var frames = 0; private var lost = 0; private var trackNs = 0L; private var since = 0L
+    private var wasBlack: Boolean? = null
+    private var wasPwd = false
+    private var lastErrorShown: String? = null
+    private var frames = 0; private var lostTrack = 0; private var lostOverlap = 0; private var holdCount = 0
+    private var prepNs = 0L; private var trackNs = 0L; private var maxShift = 0; private var since = 0L
+    private var skipShade = 0; private var skipUnstable = 0; private var skipBusy = 0; private var skipPwd = 0
+    private var ocrDone = 0; private var ocrSumMs = 0L; private var ocrMaxMs = 0L
+    private var totalFixed = 0; private var totalMiss = 0
+    // 跟踪诊断：失跟块与重叠误删块的匹配误差分布、异常位移
+    private val lostErrors = ArrayList<Float>()
+    private val overlapErrors = ArrayList<Float>()
+    private var abnormalShift = 0
+    private val shiftSamples = ArrayList<String>(3)
+    private var prevShift = 0
+    // 滑动停稳到首次扫描
+    private var scrolling = false
+    private var settleAt = 0L
+    private var settlePending = false
+    private var filterSampleAt = 0L
+    private var styleLoggedAt = 0L
+    private var bigSig = ""
+    private var bigLoggedAt = 0L
+
+    init { overflowCount.set(0); clipped.clear() }
+
+    fun statusBrief() = "现有=${items.size}块 已译=${items.count { translator.cache.containsKey(it.key) }} 识别忙=$busy 已扫=$scanSeq"
+
+    fun summary(): String {
+        val avgOcr = if (ocrDone > 0) ocrSumMs / ocrDone else 0L
+        return "扫描=${scanSeq}次(成$ocrDone) OCR均耗时=${avgOcr}ms/最大=${ocrMaxMs}ms 无障碍累计纠正=${totalFixed}处(未命中=$totalMiss) 排版溢出=${overflowCount.get()}处；${translator.summary()}"
+    }
 
     fun stop() { io.removeCallbacks(later); translator.clear() }
     fun close() { if (closed) return; closed = true; stop(); translator.close(); ocr.close(); items = emptyList(); last = null }
 
     fun onFrame(b: Bitmap, w: Int, t: Long) {
         last = b; width = w; time = t; seq++
+        val tPrep = System.nanoTime()
         prepare(b)
         estimateShift(b.height)
-        // 快滑不清表（旧版清表导致完整率瞬间归零）：先让签名跟踪逐块验证，
-        // 验证不过的块按整屏位移短暂跟随（publish 限 350ms），等无障碍整表重锁纠正。
-        // 权衡：位移估计错时可能短暂旧位，但 350ms 内必被权威坐标替换，不会长期残留错位。
-        if (abs(shift) > 180 && items.isNotEmpty()) L.i("快滑", "位移 $shift，保留 ${items.size} 块跟随重锁")
-        val start = System.nanoTime(); val before = items.size
-        items = items.filter { item ->
-            if (track(b, item)) { item.lostAt = 0L; item.tracked = true; true }
-            else {
-                item.tracked = false
-                val now = System.currentTimeMillis()
-                if (item.lostAt == 0L) item.lostAt = now
-                if (now - item.lostAt < 350) { item.box.offset(0, shift); item.box.bottom > 0 && item.box.top < b.height } else false
-            }
+        val tTrack = System.nanoTime()
+        prepNs += tTrack - tPrep
+        maxShift = maxOf(maxShift, abs(shift))
+        val before = items.size
+        val tracked = items.filter { n ->
+            if (track(b, n)) { n.miss = 0; true }
+            else if (n.miss < 2 && nearlySame(n)) { n.miss++; holdCount++; true }
+            else { if (lostErrors.size < 400) lostErrors.add(n.error); false }
         }
         val kept = ArrayList<Item>()
-        items.sortedBy { it.error }.forEach { n -> if (kept.none { it.key == n.key || overlap(it.box, n.box) }) kept.add(n) }
+        tracked.sortedBy { it.error }.forEach { n ->
+            if (kept.none { overlap(it.box, n.box) }) kept.add(n)
+            else if (overlapErrors.size < 400) overlapErrors.add(n.error)
+        }
+        if (abs(shift) >= 400 || abs(shift - prevShift) >= 300) {
+            abnormalShift++
+            if (shiftSamples.size < 3) shiftSamples.add("seq=$seq 位移${prevShift}->${shift}px")
+        }
+        prevShift = shift
+        // 滑动中 -> 停稳
+        if (abs(shift) >= 4) { scrolling = true; settlePending = false }
+        else if (scrolling) { scrolling = false; settleAt = SystemClock.uptimeMillis(); settlePending = true }
         items = kept
-        frames++; lost += before - items.size; trackNs += System.nanoTime() - start
+        frames++
+        lostTrack += before - tracked.size
+        lostOverlap += tracked.size - kept.size
+        trackNs += System.nanoTime() - tTrack
         if (t - since > 2_000_000_000L) {
-            L.i("帧", "帧数 $frames，跟踪均值 ${trackNs / frames / 1000000}ms，丢失 $lost 块，现有 ${items.size} 块，已译 ${items.count { translator.cache.containsKey(it.key) }}")
-            L.i("性能", L.drawStats() + "；" + L.health())
-            frames = 0; lost = 0; trackNs = 0; since = t
+            val prepMs = "%.1f".format(java.util.Locale.US, prepNs / frames / 1e6)
+            val trkMs = "%.1f".format(java.util.Locale.US, trackNs / frames / 1e6)
+            val doneCnt = items.count { translator.cache.containsKey(it.key) }
+            L.i("帧", "帧数 $frames(seq=$seq)，预处理均值 ${prepMs}ms，跟踪均值 ${trkMs}ms，最大位移 ${maxShift}px，原位保留 $holdCount 次，丢失 ${lostTrack + lostOverlap} 块(失跟 $lostTrack/重叠 $lostOverlap)，现有 ${items.size} 块，已译 $doneCnt，缓存 ${translator.cache.size}")
+            L.perf(L.drawStats(), "，渲染覆盖丢帧 ${Frames.takeOverwritten()} 次")
+            if (skipShade + skipUnstable + skipPwd > 0) {
+                L.i("识别跳过", "周期内跳过扫描：通知栏=$skipShade 窗口切换=$skipUnstable 密码框=$skipPwd 繁忙=$skipBusy")
+            }
+            if (lostErrors.isNotEmpty() || overlapErrors.isNotEmpty() || abnormalShift > 0) {
+                L.i("跟踪", "周期内失跟误差 ${errDist(lostErrors)}；重叠删除误差 ${errDist(overlapErrors)}；异常位移 $abnormalShift 次${if (shiftSamples.isNotEmpty()) " 样本=${shiftSamples.joinToString("; ")}" else ""}")
+            }
+            lostErrors.clear(); overlapErrors.clear(); abnormalShift = 0; shiftSamples.clear()
+            frames = 0; lostTrack = 0; lostOverlap = 0; holdCount = 0; prepNs = 0; trackNs = 0; maxShift = 0; since = t
+            skipShade = 0; skipUnstable = 0; skipBusy = 0; skipPwd = 0
         }
         publish(); schedule()
     }
@@ -98,13 +157,7 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
     private var lastScan = 0L
     private fun schedule() {
         io.removeCallbacks(later)
-        // 跟踪块太少（快滑后）时尽快无障碍重锁，缩短跟随窗口；平时 250ms 省电
-        val urgent = items.count { it.tracked } < 3
-        io.postDelayed(later, when {
-            System.currentTimeMillis() - lastScan > 1500 -> 0L
-            urgent -> 60L
-            else -> 250L
-        })
+        io.postDelayed(later, if (System.currentTimeMillis() - lastScan > 1500) 0L else 250L)
     }
 
     private fun publish() {
@@ -112,76 +165,108 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
         var black = true
         for (y in 0 until b.height step 97) for (x in 0 until width step 89)
             if (b.getPixel(x, y) and 0xF0F0F0 != 0) black = false
+        if (black != wasBlack) {
+            if (black) L.i("画面", "检测到全黑帧(seq=$seq)，可能为防截屏/DRM或切换黑场，暂停译文显示")
+            else if (wasBlack == true) L.i("画面", "全黑帧恢复正常(seq=$seq)")
+            wasBlack = black
+        }
         val sizes = tiers(items.map { it.line })
         val scale = app.getSharedPreferences("s", 0).getInt("scale", 100) / 100f
-        val nowMs = System.currentTimeMillis()
-        // tracked 正常画；刚丢失的块 350ms 内按位移跟随画，避免快滑瞬间全屏消失
-        val labels = items.filter { it.tracked || (it.lostAt != 0L && nowMs - it.lostAt < 350) }.map {
+        val labels = items.map {
             // 同一行右侧有别的文字块时不越过它
             val next = items.filter { o -> o !== it && o.box.left >= it.box.right && o.box.top < it.box.bottom && o.box.bottom > it.box.top }.minOfOrNull { o -> o.box.left - 8 }
-            Label(Rect(it.box), translator.cache[it.key], it.style, sizes(it.line) * scale, minOf(it.box.right + it.room, next ?: width), it.edge)
+            Label(Rect(it.box), translator.cache[it.key], it.style, sizes(it.line) * scale, minOf(it.box.right + it.room, next ?: width), it.key)
         }.toMutableList()
-        translator.error?.let { labels.add(Label(Rect(24, 420, width - 24, 640), it, Style(Color.WHITE, Color.RED, false), 40f, width - 24)) }
-        emit(Frame(b, width, time, labels, black))
+        val err = translator.error
+        if (err != lastErrorShown) {
+            lastErrorShown = err
+            L.i("画面提示", if (err != null) "显示错误横幅：$err" else "错误横幅已清除")
+        }
+        err?.let { labels.add(Label(Rect(24, 420, width - 24, 640), it, Style(Color.WHITE, Color.RED, false), 40f, width - 24)) }
+        emit(Frame(b, width, time, seq, labels, black))
+    }
+
+    private fun bigramSim(x: String, y: String): Double {
+        if (x.length < 2 || y.length < 2) return 0.0
+        val g = x.windowed(2).toSet(); val h = y.windowed(2).toSet()
+        return if (g.isEmpty() && h.isEmpty()) 0.0 else g.intersect(h).size * 2.0 / (g.size + h.size)
     }
 
     private fun scan() {
         val b = last ?: return
         val service = OverlayService.instance ?: return
         // 通知栏展开或窗口还在切换动画中：暂不识别
-        if (!closed && (service.shade || service.unstable)) { service.main.post { service.refresh() }; io.postDelayed(later, 300); return }
-        if (closed || busy || OverlayService.instance?.passwordFocused() == true) return
+        if (!closed && (service.shade || service.unstable)) {
+            if (service.shade) skipShade++
+            if (service.unstable) skipUnstable++
+            service.main.post { service.refresh() }; io.postDelayed(later, 300); return
+        }
+        if (closed) return
+        if (busy) { skipBusy++; return }
+        val pwd = OverlayService.instance?.passwordFocused() == true
+        if (pwd != wasPwd) {
+            wasPwd = pwd
+            L.i("安全", if (pwd) "检测到密码框获焦，暂停文字识别" else "密码框失焦，恢复文字识别")
+        }
+        if (pwd) { skipPwd++; return }
+        if (settlePending) {
+            settlePending = false
+            L.i("停稳", "滑动停稳到首次真正开始扫描 间隔 ${SystemClock.uptimeMillis() - settleAt}ms（帧seq=$seq）")
+        }
         busy = true
+        val id = ++scanSeq
         val shot = b.copy(Bitmap.Config.ARGB_8888, false)
         val at = seq
         val shotSums = sums.copyOf()
         val began = System.currentTimeMillis()
         service.snapshot { snap -> io.post {
-        if (closed) return@post
+        if (closed) { shot.recycle(); busy = false; return@post }
         var fixed = 0
-        // 无障碍优先：系统给的文字+坐标是权威位置，不靠签名猜跟踪；够多就整表替换，杜绝残留错位
-        val a11y = snap.texts.mapNotNull { (r0, t0) ->
-            val t = t0.replace('\n', ' ').trim()
-            if (t.count { it in 'a'..'z' || it in 'A'..'Z' } < 3) return@mapNotNull null
-            val r = Rect(r0); if (!r.intersect(0, 0, width, shot.height) || r.height() < 20 || r.width() < 40) return@mapNotNull null
-            if (r.top <= 3 && r.height() < 200) return@mapNotNull null
-            // 边缘半截：可见不足整段 45% 就整段不画（露出的原文是半截，盖半截遮罩更难看），
-            // 滑进来够多后下一轮重锁自然补上；够多的标记 edge，绘制时裁齐在可见切片内
-            val edge = when { r0.top < 0 -> -1; r0.bottom > shot.height -> 1; else -> 0 }
-            if (edge != 0 && r.height() < r0.height() * 0.45f) return@mapNotNull null
-            var key = t.lowercase().filter { it.isLetterOrDigit() }
-            (items.map { it.key } + translator.cache.keys).firstOrNull { similar(it, key) }?.let { key = it }
-            val style = Style.sample(shot, r)
-            Item(key, t, r, signature(r), style, 64f, Style.room(shot, r, width, style.paper), edge)
-        }.distinctBy { it.key }.sortedBy { it.box.top }
-        if (a11y.size >= 3) {
-            items = a11y
-            translator.request(a11y.associate { it.key to it.text })
-            L.i("无障碍锁定", "段 ${a11y.size}，已译 ${a11y.count { translator.cache.containsKey(it.key) }}")
-            busy = false; shot.recycle(); publish(); schedule(); return@post
-        }
+        val ocrBegan = System.currentTimeMillis()
         ocr.process(InputImage.fromBitmap(shot, 0))
             .addOnSuccessListener({ io.post(it) }) { result ->
-                if (seq - at > 90 || shot.width != last!!.width || shot.height != last!!.height) return@addOnSuccessListener
+                val ocrMs = System.currentTimeMillis() - ocrBegan
+                val totalMs = System.currentTimeMillis() - began
+                val lag = seq - at
+                ocrDone++; ocrSumMs += ocrMs; ocrMaxMs = maxOf(ocrMaxMs, ocrMs)
+                if (shot.width != last!!.width || shot.height != last!!.height) {
+                    L.i("识别", "#$id 尺寸变化丢弃结果 shot=${shot.width}x${shot.height} now=${last!!.width}x${last!!.height} 耗时=${totalMs}ms")
+                    return@addOnSuccessListener
+                }
                 val live = sums
                 sums = shotSums
                 val area = snap.content
+                var rawLines = 0; var dropGarbled = 0; var dropEdge = 0; var dropArea = 0; var dropTiny = 0
+                var trimLead = 0; var lowContrast = 0
+                val filterSamples = ArrayList<String>(3)
+                fun filterSample(reason: String, b: Rect, t: String) { if (filterSamples.size < 3) filterSamples.add("$reason${b.toShortString()} ${L.preview(t, 30)}") }
+                val garbledSamples = ArrayList<String>(2)
                 class L1(val text: String, val box: Rect, val style: Style)
                 val rows = result.textBlocks.flatMap { it.lines }.mapNotNull { l ->
-                    val b = l.boundingBox ?: return@mapNotNull null
-                    if (garbled(l.text) || b.top <= 3 || b.bottom >= shot.height - 3) return@mapNotNull null
-                    if (area != null && area.contains(b.centerX(), b.centerY()) && (b.top <= area.top + 6 || b.bottom >= area.bottom - 6)) return@mapNotNull null
+                    rawLines++
+                    val b = l.boundingBox ?: run { dropTiny++; return@mapNotNull null }
+                    if (garbled(l.text)) {
+                        dropGarbled++
+                        if (garbledSamples.size < 2) garbledSamples.add(L.preview(l.text, 50))
+                        return@mapNotNull null
+                    }
+                    if (b.top <= 3 || b.bottom >= shot.height - 3) { dropEdge++; filterSample("贴边", b, l.text); return@mapNotNull null }
+                    if (area != null && area.contains(b.centerX(), b.centerY()) && (b.top <= area.top + 6 || b.bottom >= area.bottom - 6)) { dropArea++; filterSample("滚边", b, l.text); return@mapNotNull null }
                     val r = Rect(b)
-                    if (!r.intersect(0, 0, width, shot.height) || r.height() < 8) return@mapNotNull null
+                    if (!r.intersect(0, 0, width, shot.height) || r.height() < 8) { dropTiny++; return@mapNotNull null }
                     var t = l.text
                     val e = l.elements
                     val a0 = e.getOrNull(0)?.boundingBox; val a1 = e.getOrNull(1)?.boundingBox
                     if (a0 != null && a1 != null && e[0].text.length <= 2 && a1.left - a0.right > a0.height() * 0.6f) {
-                        r.left = a1.left; t = t.removePrefix(e[0].text).trim()
+                        r.left = a1.left; t = t.removePrefix(e[0].text).trim(); trimLead++
                     }
-                    L1(t, r, Style.sample(shot, r))
+                    val st = Style.sample(shot, r)
+                    if (st.lowContrast) lowContrast++
+                    L1(t, r, st)
                 }.sortedWith(compareBy({ it.box.top }, { it.box.left }))
                 // 只有字号、颜色、粗细一致且左对齐的紧邻行才合并
+                var splitGap = 0; var splitSize = 0; var splitStyle = 0; var splitIndent = 0
+                val splitSamples = ArrayList<String>(2)
                 val groups = ArrayList<MutableList<L1>>()
                 for (row in rows) {
                     val g = groups.lastOrNull { g ->
@@ -189,43 +274,144 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                         abs(row.box.height() - h) < h * 0.22f && row.style.same(p.style) &&
                             abs(row.box.left - p.box.left) < h && row.box.top - p.box.bottom in (-h * 0.3f).toInt()..(h * 0.7f).toInt()
                     }
-                    if (g != null) g.add(row) else groups.add(mutableListOf(row))
+                    if (g != null) g.add(row) else {
+                        if (groups.isNotEmpty()) {
+                            val p = groups.last().last(); val h = p.box.height().toFloat()
+                            val gap = row.box.top - p.box.bottom
+                            if (gap < (h * 2.2f).toInt()) when {
+                                gap !in (-h * 0.3f).toInt()..(h * 0.7f).toInt() -> splitGap++
+                                abs(row.box.height() - h) >= h * 0.22f -> {
+                                    splitSize++
+                                    if (splitSamples.size < 2) splitSamples.add("字号(${p.box.height()}->${row.box.height()})")
+                                }
+                                !row.style.same(p.style) -> {
+                                    splitStyle++
+                                    if (splitSamples.size < 2) splitSamples.add("样式(${row.style.diffDesc(p.style)})")
+                                }
+                                abs(row.box.left - p.box.left) >= h -> {
+                                    splitIndent++
+                                    if (splitSamples.size < 2) splitSamples.add("缩进(Δx=${row.box.left - p.box.left},行高=${h.toInt()})")
+                                }
+                            }
+                        }
+                        groups.add(mutableListOf(row))
+                    }
                 }
                 fun exact(box: Rect, t: String) = snap.texts.firstOrNull { (b, s) ->
                     b.contains(box.centerX(), box.centerY()) && close(s, t) }?.second
+                var missNoBox = 0; var missLen = 0; var missSim = 0; var dropNoAlpha = 0
+                val missSamples = ArrayList<String>(2)
+                fun recordMiss(box: Rect, t: String) {
+                    val inside = snap.texts.filter { (b, _) -> b.contains(box.centerX(), box.centerY()) }
+                    if (inside.isEmpty()) { missNoBox++; return }
+                    val x = t.lowercase().filter { it.isLetterOrDigit() }
+                    var bestS = ""; var bestY = ""; var bestSim = -1.0; var anyLenOk = false
+                    for ((_, s) in inside) {
+                        val y = s.lowercase().filter { it.isLetterOrDigit() }
+                        val lenOk = x.length >= 3 && y.length >= 3 && x.length <= y.length * 1.25 && y.length <= x.length * 1.25
+                        if (lenOk) anyLenOk = true
+                        val sim = bigramSim(x, y)
+                        if (sim > bestSim) { bestSim = sim; bestS = s; bestY = y }
+                    }
+                    if (!anyLenOk) {
+                        missLen++
+                        if (missSamples.size < 2) missSamples.add("长差(OCR=${x.length}/控件=${bestY.length})")
+                    } else {
+                        missSim++
+                        if (missSamples.size < 2) {
+                            val simStr = "%.2f".format(java.util.Locale.US, bestSim)
+                            if (L.withText) missSamples.add("低似($simStr: OCR[${t.take(32)}] vs 控件[${bestS.replace('\n', '↵').take(32)}])")
+                            else missSamples.add("低似($simStr,长=${x.length}/${bestY.length})")
+                        }
+                    }
+                }
                 val found = groups.mapNotNull { g ->
                     val r = Rect(g[0].box); g.forEach { r.union(it.box) }
-                    val whole = exact(r, g.joinToString(" ") { it.text })
-                    var text = whole ?: g.joinToString(" ") { row -> exact(row.box, row.text)?.also { fixed++ } ?: row.text }
-                    if (whole != null) fixed++
-                    if (text.count { it in 'a'..'z' || it in 'A'..'Z' } < 3) return@mapNotNull null
+                    val joined = g.joinToString(" ") { it.text }
+                    val whole = exact(r, joined)
+                    var rowFixed = 0
+                    var text = whole ?: g.joinToString(" ") { row -> exact(row.box, row.text)?.also { fixed++; rowFixed++ } ?: row.text }
+                    if (whole != null) fixed++ else if (rowFixed == 0) recordMiss(r, joined)
+                    if (text.count { it in 'a'..'z' || it in 'A'..'Z' } < 3) { dropNoAlpha++; filterSample("少字", r, text); return@mapNotNull null }
                     text = text.replace('\n', ' ').replace(Regex("""\bAl\b(?= (?i:art|services|headhunter|video|agent|model))"""), "AI")
                     var key = text.lowercase().filter { it.isLetterOrDigit() }
                     (items.map { it.key } + translator.cache.keys).firstOrNull { similar(it, key) }?.let { key = it }
                     val heights = g.map { it.box.height() }.sorted()
                     Item(key, text, r, signature(r), g[0].style, heights[heights.size / 2].toFloat(), Style.room(shot, r, width, g[0].style.paper))
                 }
+                totalFixed += fixed; totalMiss += missNoBox + missLen + missSim
                 sums = live
                 val whole = found.filter { n -> found.none { m ->
                     m !== n && m.key.length > n.key.length && m.key.contains(n.key) &&
                         Rect.intersects(Rect(m.box).apply { inset(0, -(n.line * 2).toInt()) }, n.box) } }
+                val subDedup = found.size - whole.size
                 val now = last!!
+                val trackedNow = whole.filter { track(now, it) }
+                val dropMoved = whole.size - trackedNow.size
                 // 已译区域锁定：只有新段落明显更完整（多 40% 以上文字）才替换
-                val accepted = whole.filter { track(now, it) }.filter { n ->
-                    items.filter { Rect.intersects(it.box, n.box) }.all { old ->
-                        !translator.cache.containsKey(old.key) || n.key.length > old.key.length * 1.4 } }
-                val ready = accepted.filter { n -> translator.cache.containsKey(n.key) ||
+                val lockSamples = ArrayList<String>(3)
+                val accepted = trackedNow.filter { n ->
+                    val blockers = items.filter { Rect.intersects(it.box, n.box) }
+                    val ok = blockers.all { old -> !translator.cache.containsKey(old.key) || n.key.length > old.key.length * 1.4 }
+                    if (!ok && lockSamples.size < 3) {
+                        val old = blockers.firstOrNull { translator.cache.containsKey(it.key) && n.key.length <= it.key.length * 1.4 }
+                        lockSamples.add("${n.box.toShortString()} 新=${L.preview(n.text, 30)} 被已译旧块锁住=${old?.let { L.preview(it.text, 30) } ?: "?"}")
+                    }
+                    ok
+                }
+                val dropLocked = trackedNow.size - accepted.size
+                val replacing = accepted.filter { n -> items.any { translator.cache.containsKey(it.key) && Rect.intersects(it.box, n.box) } }
+                val waiting = replacing.filter { it.key !in unconfirmed }
+                unconfirmed = replacing.map { it.key }.toSet()
+                if (waiting.isNotEmpty()) { L.i("确认帧", "扫描#$id ${waiting.size} 段待复核"); schedule() }
+                val ready = accepted.filter { it !in waiting }.filter { n -> translator.cache.containsKey(n.key) ||
                     items.none { translator.cache.containsKey(it.key) && Rect.intersects(it.box, n.box) } }
                 items = items.filter { old -> ready.none { Rect.intersects(it.box, old.box) } } + ready
-                translator.request((accepted + items).associate { it.key to it.text })
-                L.i("无障碍", "控件文字 ${snap.texts.size}，纠正 $fixed 处，滚动区 ${snap.content?.toShortString()}")
-                L.i("锁定", "采用新段 ${ready.size}，等待替换 ${accepted.size - ready.size}，现有 ${items.size}")
+                translator.request((accepted + items).associate { it.key to it.text }, id)
+                val sampleNote = buildString {
+                    if (garbledSamples.isNotEmpty()) append(" 乱码样本=${garbledSamples.joinToString("; ")}")
+                    if (splitSamples.isNotEmpty()) append(" 断行样本=${splitSamples.joinToString("; ")}")
+                }
+                L.i("识别", "#$id OCR=${ocrMs}ms(总${totalMs}ms,滞后${lag}帧) 原始=${result.textBlocks.size}块/${rawLines}行 过滤[乱码=$dropGarbled,贴边=$dropEdge,滚边=$dropArea,过小=$dropTiny,少字=$dropNoAlpha] 去前缀=$trimLead 低对比=$lowContrast -> ${rows.size}行合${groups.size}段(断行:行距=$splitGap/字号=$splitSize/样式=$splitStyle/缩进=$splitIndent)$sampleNote")
+                val pkgTag = snap.pkg ?: if (snap.rootNull) "空根" else "未知"
+                val missNote = if (missSamples.isNotEmpty()) " 样本=${missSamples.joinToString("; ")}" else ""
+                L.i("无障碍", "包=$pkgTag 节点=${snap.nodes}${if (snap.truncated) "(超600截断)" else ""} 控件文字 ${snap.texts.size}(超长跳过=${snap.overLong}) 耗时=${snap.ms}ms，纠正 $fixed 处，未命中[无框=$missNoBox/长差=$missLen/低似=$missSim]$missNote，滚动区 ${snap.content?.toShortString()}")
+                val nowMs = System.currentTimeMillis()
+                val allowSample = nowMs - filterSampleAt > 2000
+                var sampleUsed = false
+                val filterNote = if (allowSample && filterSamples.isNotEmpty()) { sampleUsed = true; " 过滤样本=${filterSamples.joinToString("; ")}" } else ""
+                val lockNote = if (allowSample && lockSamples.isNotEmpty()) { sampleUsed = true; " 锁定样本=${lockSamples.joinToString("; ")}" } else ""
+                if (sampleUsed) filterSampleAt = nowMs
+                if (dropEdge + dropArea + dropNoAlpha > 0) L.i("识别", "#$id 过滤明细：贴边=$dropEdge 滚边=$dropArea 少字=$dropNoAlpha$filterNote")
+                L.i("锁定", "扫描#$id 采用新段 ${ready.size}，等待替换 ${accepted.size - ready.size}，子串去重 $subDedup，滞后失跟 $dropMoved，锁定拦截 $dropLocked，现有 ${items.size}$lockNote")
+                // 取色 / 粗细 / 右借位：异常时或每 5 秒抽样一次
+                if (found.isNotEmpty()) {
+                    val odd = found.filter { it.style.lowContrast || it.style.bold || it.room < 12 }
+                    if ((odd.isNotEmpty() && nowMs - styleLoggedAt > 2000) || nowMs - styleLoggedAt > 5000) {
+                        styleLoggedAt = nowMs
+                        val picks = (odd + found.filter { o -> odd.none { it === o } }).take(3)
+                        val desc = picks.joinToString("; ") { n -> "纸=${hex(n.style.paper)} 字=${hex(n.style.ink)} 粗=${n.style.bold} 右借=${n.room}px${if (n.style.lowContrast) " 低对比" else ""} ${n.box.toShortString()} ${L.preview(n.text, 24)}" }
+                        L.i("取色", "扫描#$id 采样 ${found.size} 段：低对比=${found.count { it.style.lowContrast }} 粗体=${found.count { it.style.bold }} 右借<12px=${found.count { it.room < 12 }} 右借最大=${found.maxOf { it.room }}px；样本=$desc")
+                    }
+                }
                 publish()
             }
-            .addOnFailureListener({ io.post(it) }) { L.e("识别失败", it) }
+            .addOnFailureListener({ io.post(it) }) { L.e("识别失败", "扫描#$id", it) }
             .addOnCompleteListener({ io.post(it) }) { busy = false; shot.recycle(); if (at != seq) schedule() }
         } }
     }
+
+    /** 误差 = 最佳匹配差异 / 容许上限：<0.25 很像，>=1 表示搜索范围内没有可用匹配。 */
+    private fun errDist(e: List<Float>): String {
+        if (e.isEmpty()) return "0 块"
+        val v = e.sorted()
+        fun f(x: Float) = "%.2f".format(java.util.Locale.US, x)
+        val b1 = v.count { it < 0.25f }; val b2 = v.count { it >= 0.25f && it < 0.5f }
+        val b3 = v.count { it >= 0.5f && it < 1f }; val b4 = v.count { it >= 1f }
+        return "${v.size} 块(最小${f(v.first())}/中位${f(v[v.size / 2])}/最大${f(v.last())}；<0.25:$b1, 0.25~0.5:$b2, 0.5~1:$b3, >=1:$b4)"
+    }
+
+    private fun hex(c: Int) = String.format(java.util.Locale.US, "#%06X", c and 0xFFFFFF)
 
     private fun overlap(a: Rect, b: Rect): Boolean {
         val r = Rect()
@@ -239,10 +425,25 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
             val v = lines.sorted()
             var lo = v[v.size / 4]; var hi = v[v.size * 3 / 4]
             if (hi < lo * 1.18f) { lo = v[v.size / 2]; hi = lo }
+            val oldS = small; val oldL = large
             if (abs(lo - small) > small * 0.08f) small = lo
             if (abs(hi - large) > large * 0.08f) large = hi
+            if (small != oldS || large != oldL) {
+                fun f(x: Float) = "%.1f".format(java.util.Locale.US, x)
+                val kind = if (oldS == 0f && oldL == 0f) "建立" else "变化(超过8%阈值)"
+                L.i("字号档", "档位$kind：小档 ${f(oldS)}->${f(small)} 大档 ${f(oldL)}->${f(large)}，本帧行高 ${v.size} 个 四分位=${f(lo)}/${f(hi)} 行高范围=${f(v.first())}~${f(v.last())}")
+            }
         }
-        return { line -> 0.86f * if (line > large * 1.5f) line else if (abs(line - large) < abs(line - small)) large else small }
+        val lg = large; val sm = small
+        val big = items.filter { it.line > lg * 1.5f }
+        val sig = big.joinToString("|") { it.key }
+        val nowMs = System.currentTimeMillis()
+        if (sig != bigSig && nowMs - bigLoggedAt > 2000) {
+            bigSig = sig; bigLoggedAt = nowMs
+            val desc = big.take(3).joinToString("; ") { "行高=${"%.0f".format(java.util.Locale.US, it.line)} ${it.box.toShortString()} ${L.preview(it.text, 24)}" }
+            L.i("字号档", "判为大标题(行高>大档x1.5) ${big.size} 块${if (desc.isNotEmpty()) "：$desc" else ""}")
+        }
+        return { line -> 0.86f * if (line > lg * 1.5f) line else if (abs(line - lg) < abs(line - sm)) lg else sm }
     }
 
     private fun garbled(t: String): Boolean {
@@ -269,12 +470,12 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
     private fun prepare(b: Bitmap) {
         cols = b.width / 4 + 1
         if (sums.size != cols * b.height) sums = IntArray(cols * b.height)
-        val px = IntArray(b.width * b.height)
-        b.getPixels(px, 0, b.width, 0, 0, b.width, b.height)
+        val row = IntArray(b.width)
         for (y in 0 until b.height) {
-            var s = 0; var k = y * cols; val base = y * b.width
+            b.getPixels(row, 0, b.width, 0, y, b.width, 1)
+            var s = 0; var k = y * cols
             sums[k] = 0
-            for (x in 0 until b.width - 3 step 4) { s += (px[base + x] shr 8) and 255; sums[++k] = s }
+            for (x in 0 until b.width - 3 step 4) { s += (row[x] shr 8) and 255; sums[++k] = s }
         }
     }
     /** 比较前后两帧的整行亮度，估计整屏纵向位移。只用已发生的画面，不做预测。 */
@@ -283,12 +484,11 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
         shift = 0
         if (profile.size == h) {
             var best = Long.MAX_VALUE
-            for (d in -600..600 step 4) {
+            for (d in -600..600 step 2) {
                 var diff = 0L
                 var y = h / 5
-                while (y < h * 4 / 5) { val o = y - d; if (o in 0 until h) diff += abs(now[y] - profile[o]); y += 12 }
-                val score = diff + abs(d) * 300L
-                if (score < best) { best = score; shift = d }
+                while (y < h * 4 / 5) { val o = y - d; if (o in 0 until h) diff += abs(now[y] - profile[o]); y += 6 }
+                if (diff < best || (diff == best && abs(d) < abs(shift))) { best = diff; shift = d }
             }
         }
         profile = now
@@ -296,15 +496,22 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
     private fun rowSum(r: Rect, y: Int) = sums[y * cols + r.right / 4] - sums[y * cols + r.left / 4]
     private fun signature(r: Rect) = IntArray(r.height()) { rowSum(r, r.top + it) }
 
+    private fun nearlySame(n: Item): Boolean {
+        val r = n.box
+        if (r.top < 0 || r.right / 4 >= cols || (r.top + n.sig.size) * cols > sums.size) return false
+        var diff = 0L
+        for (i in n.sig.indices) diff += abs(rowSum(r, r.top + i) - n.sig[i])
+        return diff < n.sig.size.toLong() * ((r.width() + 3) / 4) * 8 * 3 / 2
+    }
+
     private fun track(b: Bitmap, it: Item): Boolean {
         val r = it.box
         if (r.right > b.width) return false
-        val hint0 = r.top + shift
-        val lo = maxOf(0, hint0 - 90)
-        val hi = minOf(b.height, hint0 + r.height() + 90)
+        val lo = maxOf(0, r.top - 600)
+        val hi = minOf(b.height, r.bottom + 600)
         if (hi - lo < r.height()) return false
         val limit = it.sig.size * ((r.width() + 3) / 4) * 8
-        var best = (limit * 0.6).toInt()
+        var best = limit
         var bestTop = -1
         fun test(top: Int) {
             if (top < lo || top + it.sig.size > hi) return
@@ -315,8 +522,8 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
         }
         // 先试原位置（固定栏）和整屏位移处，都不像再向两侧搜索
         val hint = r.top + shift
-        test(hint); if (r.top < 300) test(r.top)
-        if (best > limit / 8) for (d in 1..90) { test(hint - d); test(hint + d) }
+        test(r.top); test(hint)
+        if (best > limit / 8) for (d in 1..600) { test(hint - d); test(hint + d) }
         it.error = best.toFloat() / limit
         if (bestTop < 0) return false
         r.offsetTo(r.left, bestTop)

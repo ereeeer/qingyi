@@ -16,18 +16,17 @@ class OverlayService : AccessibilityService() {
     private var mirror: Mirror? = null
     private var close: Button? = null
     private var rec: Button? = null
-    @Volatile private var recorder: Recorder? = null
-    @Volatile private var lastFrame: Frame? = null
-    private val recThread = HandlerThread("recorder").apply { start() }
-    private val recHandler = Handler(recThread.looper)
+    private var recorder: Recorder? = null
     @Volatile var unstable = false
     private var skipStat = false
     @Volatile var shade = false
         private set
-    private var lastH = 0
+    private var lastState = ""
     private var drawn = 0L
     @Volatile private var markX = -1
     @Volatile private var markY = -1
+
+    fun markDesc() = "mark=$markX,$markY"
 
     fun sawItself(b: Bitmap, width: Int): Boolean {
         val x = markX; val y = markY
@@ -40,11 +39,10 @@ class OverlayService : AccessibilityService() {
     private var appTop = 0
     private val wm by lazy { getSystemService(WindowManager::class.java) }
 
-    override fun onServiceConnected() { instance = this; L.i("无障碍", "已连接") }
-    override fun onInterrupt() {}
-    override fun onDestroy() { hide(); instance = null }
-    private var lastRefresh = 0L
-    override fun onAccessibilityEvent(e: AccessibilityEvent?) { val now = SystemClock.uptimeMillis(); if (now - lastRefresh > 200) { lastRefresh = now; refresh() } }
+    override fun onServiceConnected() { instance = this; L.i("无障碍", "已连接 flags=${serviceInfo?.flags}") }
+    override fun onInterrupt() { L.i("无障碍", "服务中断(onInterrupt)") }
+    override fun onDestroy() { L.i("无障碍", "服务销毁(onDestroy)"); hide(); instance = null }
+    override fun onAccessibilityEvent(e: AccessibilityEvent?) { refresh() }
 
     private fun params(w: Int, h: Int, extra: Int) = WindowManager.LayoutParams(w, h,
         WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
@@ -56,61 +54,74 @@ class OverlayService : AccessibilityService() {
 
     fun show(onClose: () -> Unit) {
         hide()
-        autoDone = false
         capturedVisible = true
-        val m = Mirror(this)
-        wm.addView(m, params(-1, 1, WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE).apply { gravity = Gravity.TOP })
-        mirror = m
-        val c = Button(this).apply { text = "停止"; setOnClickListener { onClose() } }
-        wm.addView(c, params(-2, -2, 0).apply { gravity = Gravity.END or Gravity.CENTER_VERTICAL })
-        close = c
-        val button = Button(this).apply { text = "录制"; setOnClickListener { toggleRecord() } }
-        wm.addView(button, params(-2, -2, 0).apply { gravity = Gravity.END or Gravity.CENTER_VERTICAL; y = 180 })
-        rec = button
-        refresh()
+        lastState = ""
+        try {
+            val m = Mirror(this)
+            wm.addView(m, params(-1, 1, WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE).apply { gravity = Gravity.TOP })
+            mirror = m
+            val c = Button(this).apply { text = "停止"; setOnClickListener { L.i("操作", "点击悬浮停止按钮"); onClose() } }
+            wm.addView(c, params(-2, -2, 0).apply { gravity = Gravity.END or Gravity.CENTER_VERTICAL })
+            close = c
+            val button = Button(this).apply { text = "录制"; setOnClickListener { toggleRecord() } }
+            wm.addView(button, params(-2, -2, 0).apply { gravity = Gravity.END or Gravity.CENTER_VERTICAL; y = 180 })
+            rec = button
+            refresh()
+        } catch (e: Exception) {
+            L.e("悬浮窗异常", "创建悬浮层失败", e)
+        }
     }
 
     private val tick = object : Runnable {
-        override fun run() { if (recorder != null) { lastFrame?.let { recorder?.add(it) }; recHandler.postDelayed(this, 33) } }
-    }
-    private var autoDone = false
-    private fun startRecord(f: Frame): Boolean {
-        if (recorder != null) return true
-        return try { recorder = Recorder(this, f.width, f.bitmap.height); rec?.text = "停录"; recHandler.post(tick); true }
-        catch (e: Exception) { L.e("录屏启动", e); android.widget.Toast.makeText(this, "无法开始录制", 1).show(); false }
+        override fun run() { if (recorder != null) { mirror?.invalidate(); main.postDelayed(this, 100) } }
     }
     private fun toggleRecord() {
         if (recorder != null) { stopRecord(); return }
-        val f = mirror?.frame ?: return
-        startRecord(f)
+        val f = mirror?.frame
+        if (f == null) { L.i("录屏", "点击录制但当前尚无画面帧"); return }
+        try { recorder = Recorder(this, f.width, f.bitmap.height, f.seq); rec?.text = "停录"; main.post(tick) }
+        catch (e: Exception) { L.e("录屏启动", e); android.widget.Toast.makeText(this, "无法开始录制", 1).show() }
     }
     private fun stopRecord() {
         val r = recorder ?: return
         recorder = null; rec?.text = "录制"
-        recHandler.post { val msg = r.stop(); main.post { android.widget.Toast.makeText(this, msg, 1).show() } }
+        android.widget.Toast.makeText(this, r.stop(mirror?.frame?.seq ?: 0), 1).show()
     }
 
     fun hide() {
         stopRecord()
-        rec?.let { wm.removeView(it) }; rec = null
-        mirror?.let { wm.removeView(it) }; close?.let { wm.removeView(it) }
-        mirror = null; close = null; markX = -1; markY = -1
+        rec?.let { runCatching { wm.removeView(it) }.onFailure { e -> L.e("悬浮窗异常", "移除录制按钮失败", e) } }; rec = null
+        mirror?.let { runCatching { wm.removeView(it) }.onFailure { e -> L.e("悬浮窗异常", "移除画面层失败", e) } }
+        close?.let { runCatching { wm.removeView(it) }.onFailure { e -> L.e("悬浮窗异常", "移除停止按钮失败", e) } }
+        mirror = null; close = null; markX = -1; markY = -1; lastState = ""
+    }
+
+    private fun winType(t: Int) = when (t) {
+        AccessibilityWindowInfo.TYPE_APPLICATION -> "应用"
+        AccessibilityWindowInfo.TYPE_INPUT_METHOD -> "输入法"
+        AccessibilityWindowInfo.TYPE_SYSTEM -> "系统"
+        AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY -> "无障碍"
+        AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER -> "分屏条"
+        AccessibilityWindowInfo.TYPE_MAGNIFICATION_OVERLAY -> "放大镜"
+        else -> "类型$t"
     }
 
     /** 只盖住应用区域：避开状态栏、导航栏和输入法；通知栏拉下时隐藏。 */
     fun refresh() {
         val m = mirror ?: return
+        val t0 = SystemClock.uptimeMillis()
         val metrics = wm.maximumWindowMetrics
         val screen = metrics.bounds
         val top = metrics.windowInsets.getInsets(WindowInsets.Type.statusBars()).top
-        var bottom = screen.height() - metrics.windowInsets.getInsets(WindowInsets.Type.navigationBars()).bottom
+        val navBottom = screen.height() - metrics.windowInsets.getInsets(WindowInsets.Type.navigationBars()).bottom
+        var bottom = navBottom
         shade = false
         var best = 0
         var moving = false
         appLeft = 0; appTop = 0
-        val oldShade = m.visibility
         val r = Rect()
-        for (w in windows) {
+        val ws = runCatching { windows }.getOrDefault(emptyList())
+        for (w in ws) {
             w.getBoundsInScreen(r)
             when (w.type) {
                 AccessibilityWindowInfo.TYPE_INPUT_METHOD -> bottom = minOf(bottom, r.top)
@@ -124,65 +135,111 @@ class OverlayService : AccessibilityService() {
         unstable = moving
         val p = m.layoutParams as WindowManager.LayoutParams
         val h = maxOf(1, bottom - top)
-        if (p.y != top || p.height != h) { p.y = top; p.height = h; wm.updateViewLayout(m, p) }
+        if (p.y != top || p.height != h) {
+            p.y = top; p.height = h
+            runCatching { wm.updateViewLayout(m, p) }.onFailure { L.e("悬浮窗异常", "更新悬浮层尺寸失败", it) }
+        }
         m.apply()
-        if (oldShade != m.visibility || p.height != lastH) { lastH = p.height; L.i("悬浮层", "显示=${m.visibility == View.VISIBLE} 高=${p.height} 通知栏=$shade 应用原点=$appLeft,$appTop") }
+        val imeH = maxOf(0, navBottom - bottom)
+        val pkg = runCatching { rootInActiveWindow?.packageName?.toString() }.getOrNull() ?: "未知"
+        val key = "${m.visibility == View.VISIBLE}|${p.height}|$top|$imeH|$shade|$unstable|$capturedVisible|${m.frame?.black == true}|$appLeft,$appTop|$pkg"
+        if (key != lastState) {
+            lastState = key
+            L.i("悬浮层", "显示=${m.visibility == View.VISIBLE} 高=${p.height} 顶=$top 输入法=$imeH 通知栏=$shade 切换中=$unstable 目标可见=$capturedVisible 黑屏=${m.frame?.black == true} 应用原点=$appLeft,$appTop 前台=$pkg 窗口数=${ws.size}")
+            if (shade || unstable || appLeft != 0 || appTop != 0) {
+                val detail = ws.joinToString(" | ") { w ->
+                    val b = Rect().also { w.getBoundsInScreen(it) }
+                    val flags = (if (w.isFocused) "*" else "") + (if (w.isActive) "+" else "")
+                    val title = w.title?.toString()?.replace('\n', ' ')?.take(20)?.let { "($it)" } ?: ""
+                    "${winType(w.type)}#L${w.layer}$flags${b.toShortString()}$title"
+                }
+                L.i("窗口明细", detail)
+            }
+        }
+        val cost = SystemClock.uptimeMillis() - t0
+        if (cost > 20) L.i("主线程慢", "refresh 耗时 ${cost}ms 窗口数=${ws.size}")
     }
 
-    class Snap(val texts: List<Pair<Rect, String>>, val content: Rect?)
+    class Snap(
+        val texts: List<Pair<Rect, String>>,
+        val content: Rect?,
+        val pkg: String?,
+        val nodes: Int,
+        val truncated: Boolean,
+        val overLong: Int,
+        val ms: Long,
+        val rootNull: Boolean
+    )
     private val reader = java.util.concurrent.Executors.newSingleThreadExecutor()
 
     /** 读取可见控件文字和最大的滚动区；跳过密码框和输入框。坐标换算为画面坐标。 */
     fun snapshot(done: (Snap) -> Unit) {
         reader.execute {
+            val t0 = SystemClock.uptimeMillis()
             val texts = ArrayList<Pair<Rect, String>>()
             var content: Rect? = null
             var count = 0
+            var overLong = 0
+            var pkg: String? = null
+            var rootNull = true
             fun walk(n: android.view.accessibility.AccessibilityNodeInfo) {
                 if (count++ > 600 || !n.isVisibleToUser || n.isPassword || n.isEditable) return
                 val r = Rect(); n.getBoundsInScreen(r); r.offset(-appLeft, -appTop)
-                (n.text ?: n.contentDescription)?.toString()?.takeIf { it.length in 3..1500 }?.let { texts.add(r to it) }
+                (n.text ?: n.contentDescription)?.toString()?.let { s ->
+                    if (s.length > 1500) overLong++
+                    else if (s.length >= 3) texts.add(r to s)
+                }
                 if (n.isScrollable && r.height() > r.width() / 2 && r.width() * r.height() > (content?.let { it.width() * it.height() } ?: 0)) content = r
                 for (i in 0 until n.childCount) n.getChild(i)?.let { walk(it) }
             }
-            try { rootInActiveWindow?.let { walk(it) } } catch (e: Exception) { L.e("无障碍取字", e) }
-            done(Snap(texts, content))
+            try {
+                val root = rootInActiveWindow
+                if (root != null) { rootNull = false; pkg = root.packageName?.toString(); walk(root) }
+            } catch (e: Exception) { L.e("无障碍取字", e) }
+            done(Snap(texts, content, pkg, count, count > 600, overLong, SystemClock.uptimeMillis() - t0, rootNull))
         }
     }
 
-    fun passwordFocused() = rootInActiveWindow?.findFocus(android.view.accessibility.AccessibilityNodeInfo.FOCUS_INPUT)?.isPassword == true
+    fun passwordFocused() = runCatching { rootInActiveWindow?.findFocus(android.view.accessibility.AccessibilityNodeInfo.FOCUS_INPUT)?.isPassword == true }.getOrDefault(false)
 
-    fun submit(f: Frame) {
-        mirror?.let { it.frame = f; it.apply() }
-        // 内置录屏不依赖悬浮层是否可见/是否点中按钮：有译文才自动开录（autoRecord=秒数，测试用），每帧直写合成画面
-        val secs = getSharedPreferences("s", 0).getInt("autoRecord", 0)
-        if (secs > 0 && !autoDone && recorder == null && f.labels.count { it.hasText } >= 3) {
-            if (startRecord(f)) { autoDone = true; L.i("录屏", "自动录制 ${secs} 秒，译文 ${f.labels.count { it.hasText }} 块")
-                main.postDelayed({ stopRecord() }, secs * 1000L) }
-        }
-        lastFrame = f
-    }
+    fun submit(f: Frame) { mirror?.let { it.frame = f; it.apply() } }
 
     inner class Mirror(c: Context) : View(c) {
         var frame: Frame? = null
+        private var drawnFrame: Frame? = null
         private val at = IntArray(2)
         fun apply() {
             val f = frame
-            if (visibility != VISIBLE) skipStat = true
-            visibility = if (f != null && !f.black && capturedVisible && !shade) VISIBLE else INVISIBLE
+            val wasVis = visibility == VISIBLE
+            if (!wasVis) skipStat = true
+            val nowVis = f != null && !f.black && capturedVisible && !shade
+            visibility = if (nowVis) VISIBLE else INVISIBLE
+            if (wasVis != nowVis && f != null) {
+                L.i("悬浮层", "画面层可见性 -> $nowVis（帧#${f.seq} 黑屏=${f.black} 目标可见=$capturedVisible 通知栏=$shade）")
+            }
             invalidate()
         }
         override fun onDraw(c: Canvas) {
             val f = frame ?: return
+            val tDraw = System.nanoTime()
             getLocationOnScreen(at)
-            if (f.time != drawn) { drawn = f.time; if (skipStat) skipStat = false else L.draw((System.nanoTime() - f.time) / 1e6f) }
+            if (f.time != drawn) { drawn = f.time; if (skipStat) skipStat = false else L.draw((tDraw - f.time) / 1e6f) }
             c.save()
             c.translate((appLeft - at[0]).toFloat(), (appTop - at[1]).toFloat())
+            val src = Rect(0, 0, f.width, f.bitmap.height)
+            c.drawBitmap(f.bitmap, src, src, null)
             for (l in f.labels) l.draw(c)
+            if (f !== drawnFrame) {
+                drawnFrame = f
+                val keys = f.labels.filter { it.hasText && it.key.isNotEmpty() }.map { it.key }
+                if (keys.isNotEmpty()) Translator.shown?.drawn(keys)
+            }
             c.restore()
+            recorder?.add(f)
             c.drawRect(40f, 80f, 64f, 104f, Paint().apply { color = Color.MAGENTA })
             c.drawRect(64f, 80f, 88f, 104f, Paint().apply { color = Color.GREEN })
             markX = at[0] + 40; markY = at[1] + 80
+            L.drawCost((System.nanoTime() - tDraw) / 1e6f)
         }
     }
 }
