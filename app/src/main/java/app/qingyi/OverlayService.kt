@@ -67,6 +67,15 @@ class OverlayService : AccessibilityService() {
             wm.addView(button, params(-2, -2, 0).apply { gravity = Gravity.END or Gravity.CENTER_VERTICAL; y = 180 })
             rec = button
             refresh()
+            // Debug-only emulator auto-test: floating buttons are not reachable via uiautomator/screenshot,
+            // so auto-start recording and auto-stop the session when pref autoRecord>0. Release builds unaffected.
+            val debuggable = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+            val autoSec = getSharedPreferences("s", MODE_PRIVATE).getInt("autoRecord", 0)
+            if (debuggable && autoSec > 0) {
+                L.i("录屏", "debug自动录制将在6秒后开始，${autoSec}秒后停录并停止会话")
+                main.postDelayed({ if (recorder == null) toggleRecord() }, 6000)
+                main.postDelayed({ stopRecord(); onClose() }, autoSec * 1000L)
+            }
         } catch (e: Exception) {
             L.e("悬浮窗异常", "创建悬浮层失败", e)
         }
