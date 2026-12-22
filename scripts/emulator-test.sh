@@ -43,12 +43,7 @@ PY
 }
 tap_any() { for t in "$@"; do if tap_text "$t"; then return 0; fi; done; return 1; }
 
-# 1) enable accessibility service (overlay uses TYPE_ACCESSIBILITY_OVERLAY, no alert-window needed)
-adb shell settings put secure enabled_accessibility_services app.qingyi/app.qingyi.OverlayService
-adb shell settings put secure accessibility_enabled 1
-sleep 2
-
-# 2) preset prefs: agree + edge engine + log text
+# 2) preset prefs (before enabling a11y; force-stop would unbind it): agree + edge engine + log text
 adb shell am start -n app.qingyi/.MainActivity; sleep 4
 adb shell am force-stop app.qingyi; sleep 1
 adb shell "run-as app.qingyi mkdir -p shared_prefs"
@@ -60,7 +55,7 @@ adb push /tmp/s.xml /sdcard/s.xml >/dev/null
 adb shell "run-as app.qingyi cp /sdcard/s.xml shared_prefs/s.xml" || adb shell "cat /sdcard/s.xml | run-as app.qingyi sh -c 'cat > shared_prefs/s.xml'"
 adb shell settings put secure enabled_accessibility_services app.qingyi/app.qingyi.OverlayService
 adb shell settings put secure accessibility_enabled 1
-sleep 2
+sleep 4
 adb shell dumpsys accessibility > test-output/accessibility.txt || true
 
 # 3) open main, tap start test (scroll until visible)
