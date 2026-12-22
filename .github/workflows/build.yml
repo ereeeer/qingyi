@@ -1,5 +1,7 @@
 name: build-and-auto-test
 on: [push, workflow_dispatch]
+permissions:
+  contents: write
 jobs:
   apk-test:
     runs-on: ubuntu-latest
@@ -12,14 +14,29 @@ jobs:
       - run: gradle :app:assembleDebug --stacktrace
       - uses: actions/upload-artifact@v4
         with: { name: qingyi-apk, path: app/build/outputs/apk/debug/*.apk }
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
       - name: Emulator auto install swipe record
         uses: reactivecircus/android-emulator-runner@v2
         with:
-          api-level: 35
+          api-level: 34
           target: google_apis
           arch: x86_64
           profile: pixel_6
+          disable-animations: true
+          emulator-boot-timeout: 900
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           script: bash scripts/emulator-test.sh
       - uses: actions/upload-artifact@v4
         if: always()
-        with: { name: qingyi-test-output, path: test-output/ }
+        with: { name: qingyi-test-output, path: test-output/, if-no-files-found: warn }
+      - name: Publish test output to release
+        if: always() && hashFiles('test-output/**') != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: test-${{ github.run_number }}
+          name: Auto test ${{ github.run_number }}
+          files: test-output/*
