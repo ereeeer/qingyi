@@ -109,7 +109,7 @@ shot 07-english-page; dump 07-english-page
 tap_any "录制" || adb shell input tap 980 1380
 step "tapped floating 录制"
 sleep 2; shot 07b-recording
-adb shell screenrecord --time-limit 170 /sdcard/qingyi-test.mp4 &
+adb shell screenrecord --time-limit 60 /sdcard/qingyi-test.mp4 &
 REC=$!
 
 step "0:30 slow swipe half screen + settle 3s x3 (3rd aims edge line)"
@@ -172,6 +172,8 @@ if grep -q "FATAL EXCEPTION" test-output/logcat.txt && grep -A5 "FATAL EXCEPTION
 if [ ! -s test-output/qingyi-overlay.mp4 ]; then echo "FAIL: built-in recorder produced no qingyi-overlay.mp4"; fi
 grep -q "已保存" test-output/qingyi-run.log || echo "FAIL: run.log has no recorder saved line"
 rm -f test-output/tap-tmp.xml
+find test-output -type f -size 0 -delete
+ls -la test-output/ > test-output/file-list.txt
 grep -q "会话汇总" test-output/qingyi-run.log && echo "SESSION_SUMMARY_OK" || echo "WARN: no 会话汇总 in run.log"
 [ -s test-output/qingyi-log-export.txt ] && echo "EXPORT_LOG_OK" || echo "WARN: no exported log"
 echo "AUTO_TEST_OK overlay=$(stat -c%s test-output/qingyi-overlay.mp4) bytes"
