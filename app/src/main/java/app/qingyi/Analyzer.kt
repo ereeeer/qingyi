@@ -221,6 +221,10 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
         val began = System.currentTimeMillis()
         service.snapshot { snap -> io.post {
         if (closed) { shot.recycle(); busy = false; return@post }
+        if (snap.pkg == app.packageName && snap.texts.any { it.second.contains("开始测试") || it.second.contains("保存设置") }) {
+            L.i("识别", "#$id 跳过：当前是轻译设置页，不扫残留")
+            shot.recycle(); busy = false; io.postDelayed(later, 500); return@post
+        }
         var fixed = 0
         val ocrBegan = System.currentTimeMillis()
         ocr.process(InputImage.fromBitmap(shot, 0))

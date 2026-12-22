@@ -23,6 +23,7 @@ class OverlayService : AccessibilityService() {
         private set
     private var lastState = ""
     private var drawn = 0L
+    @Volatile private var showAtMs = 0L
     @Volatile private var markX = -1
     @Volatile private var markY = -1
 
@@ -39,7 +40,13 @@ class OverlayService : AccessibilityService() {
     private var appTop = 0
     private val wm by lazy { getSystemService(WindowManager::class.java) }
 
-    override fun onServiceConnected() { instance = this; L.i("无障碍", "已连接 flags=${serviceInfo?.flags}") }
+    override fun onServiceConnected() {
+        instance = this; L.i("无障碍", "已连接 flags=${serviceInfo?.flags}")
+        if (CaptureService.running) {
+            L.i("无障碍", "重连时采集会话仍在运行，自动恢复悬浮层")
+            main.post { show { CaptureService.instance?.stopSelf() } }
+        }
+    }
     override fun onInterrupt() { L.i("无障碍", "服务中断(onInterrupt)") }
     override fun onDestroy() { L.i("无障碍", "服务销毁(onDestroy)"); hide(); instance = null }
     override fun onAccessibilityEvent(e: AccessibilityEvent?) { refresh() }
@@ -53,6 +60,7 @@ class OverlayService : AccessibilityService() {
     }
 
     fun show(onClose: () -> Unit) {
+        showAtMs = android.os.SystemClock.uptimeMillis()
         hide()
         capturedVisible = true
         lastState = ""
@@ -218,7 +226,8 @@ class OverlayService : AccessibilityService() {
 
     fun submit(f: Frame) { mirror?.let { it.frame = f; it.apply() }
         val debuggable = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
-        if (debuggable && recorder == null && getSharedPreferences("s", MODE_PRIVATE).getInt("autoRecord", 0) > 0) {
+        val delaySec = getSharedPreferences("s", MODE_PRIVATE).getInt("recordDelaySec", 0)
+        if (debuggable && recorder == null && getSharedPreferences("s", MODE_PRIVATE).getInt("autoRecord", 0) > 0 && android.os.SystemClock.uptimeMillis() - showAtMs >= delaySec * 1000L) {
             L.i("录屏", "debug首帧上屏，自动开始录制 帧#${f.seq}")
             toggleRecord()
         }

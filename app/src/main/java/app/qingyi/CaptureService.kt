@@ -10,7 +10,7 @@ import android.media.projection.*
 import android.os.*
 
 class CaptureService : Service() {
-    companion object { private var sessionSeq = 0 }
+    companion object { private var sessionSeq = 0; @Volatile var instance: CaptureService? = null; @Volatile var running = false }
     private var sessionId = 0
     private var startedAt = 0L
     private var lastFrameAt = 0L
@@ -67,7 +67,7 @@ class CaptureService : Service() {
         val code = intent.getIntExtra("code", 0)
         val p = getSystemService(MediaProjectionManager::class.java).getMediaProjection(code, data)
         if (p == null) { L.i("采集", "启动失败：getMediaProjection 返回空 code=$code"); stopSelf(); return START_NOT_STICKY }
-        projection = p
+        projection = p; instance = this; running = true
         sessionId = ++sessionSeq
         startedAt = SystemClock.uptimeMillis()
         L.resetPeaks()
@@ -190,6 +190,7 @@ class CaptureService : Service() {
     }
 
     override fun onDestroy() {
+        running = false; if (instance === this) instance = null
         stopped = true
         val dur = if (startedAt > 0) "%.1f".format(java.util.Locale.US, (SystemClock.uptimeMillis() - startedAt) / 1000f) else "0.0"
         val sid = sessionId
