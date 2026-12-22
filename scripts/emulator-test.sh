@@ -27,11 +27,6 @@ EOF
 adb push /tmp/s.xml /sdcard/s.xml >/dev/null
 adb shell "run-as app.qingyi cp /sdcard/s.xml shared_prefs/s.xml" || adb shell "cat /sdcard/s.xml | run-as app.qingyi sh -c 'cat > shared_prefs/s.xml'"
 
-# enable accessibility ONCE, then never touch it again
-adb shell settings put secure accessibility_enabled 1
-adb shell settings put secure enabled_accessibility_services app.qingyi/app.qingyi.OverlayService
-sleep 4
-step "accessibility enabled once; no uiautomator dump from here on"
 
 # main page blind taps (bounds from prior dump): 保存设置 540,1880 测试连接 540,2006
 adb shell am start -n app.qingyi/.MainActivity; sleep 4
@@ -45,6 +40,11 @@ adb shell input keyevent BACK; sleep 1
 # scroll a little so 开始测试 is fully visible, then tap it
 adb shell input swipe 540 1800 540 1200 400; sleep 1
 shot 01d-before-start
+# enable accessibility ONCE, last, then never touch it again (it gets destroyed if left idle)
+adb shell settings put secure accessibility_enabled 1
+adb shell settings put secure enabled_accessibility_services app.qingyi/app.qingyi.OverlayService
+sleep 4
+step "accessibility enabled once just before start; no uiautomator dump at all"
 tap 540 2230; step "blind tap 开始测试"; sleep 4
 shot 02-projection-dialog
 # MediaProjection dialog: Start now at 854,1592 (emulator shows entire-screen dialog;
