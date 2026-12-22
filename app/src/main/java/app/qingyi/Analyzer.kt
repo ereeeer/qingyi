@@ -237,7 +237,7 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                 val lag = seq - at
                 ocrDone++; ocrSumMs += ocrMs; ocrMaxMs = maxOf(ocrMaxMs, ocrMs)
                 // 自适应降尺寸：真机 OCR ~120ms 不触发；模拟器慢时逐级降，缓解堵死
-                ocrScale = when { ocrMs > 15000 -> 0.35f; ocrMs > 4000 -> 0.5f; ocrMs > 1500 -> 0.7f; ocrMs < 600 && ocrScale < 1f -> minOf(1f, ocrScale + 0.15f); else -> ocrScale }
+                ocrScale = when { ocrMs > 8000 -> 0.35f; ocrMs > 4000 -> minOf(ocrScale, 0.5f); ocrMs > 1500 -> minOf(ocrScale, 0.7f); ocrMs < 600 && ocrScale < 1f -> minOf(1f, ocrScale + 0.15f); else -> ocrScale }
                 if (ocrScale != scaleUsed) L.i("识别", "#$id OCR耗时=${ocrMs}ms 输入缩放 $scaleUsed->$ocrScale")
                 if (result.text.contains("保存设置") || result.text.contains("开始测试") || result.text.contains("智谱")) {
                     L.i("识别", "#$id 跳过：shot 是设置页旧帧，与快照时序不一致，不扫残留")
