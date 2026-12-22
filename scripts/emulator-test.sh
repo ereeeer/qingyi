@@ -95,17 +95,24 @@ adb shell am start -n app.qingyi/.TestPageActivity
 sleep 8
 shot 07-english-page; dump 07-english-page
 
-# 6) record slow scrolls
+# 6) app recorder (composite with overlay) + screenrecord
+adb shell input tap 950 1380; sleep 2; shot 07b-recording
 adb shell screenrecord --time-limit 25 /sdcard/qingyi-test.mp4 &
 REC=$!
 sleep 1
-for i in 1 2 3; do adb shell input swipe 540 1750 540 650 900; sleep 2; done
+adb shell input swipe 540 1750 540 900 1200; sleep 2
+adb shell input swipe 540 1900 540 500 250; sleep 2
+adb shell input swipe 540 1900 540 400 180; sleep 3
 shot 08-mid-scroll
-for i in 1 2; do adb shell input swipe 540 650 540 1750 900; sleep 2; done
+adb shell input swipe 540 500 540 1750 300; sleep 1
+adb shell input tap 540 1200; sleep 3
 sleep 3
 shot 09-after-scroll
 wait $REC || true
 adb pull /sdcard/qingyi-test.mp4 test-output/ || true
+adb shell input tap 950 1380; sleep 3
+adb shell ls -la /sdcard/Movies/Qingyi/ > test-output/movies.txt || true
+for v in $(adb shell ls /sdcard/Movies/Qingyi/ 2>/dev/null | tr -d '\r'); do adb pull "/sdcard/Movies/Qingyi/$v" test-output/qingyi-overlay.mp4 || true; done
 
 adb logcat -d > test-output/logcat.txt || true
 adb shell "run-as app.qingyi cat files/run.log" > test-output/qingyi-run.log 2>/dev/null || true
