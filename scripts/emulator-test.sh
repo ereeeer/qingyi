@@ -49,7 +49,7 @@ adb shell am force-stop app.qingyi; sleep 1
 adb shell "run-as app.qingyi mkdir -p shared_prefs"
 cat > /tmp/s.xml <<'EOF'
 <?xml version='1.0' encoding='utf-8' standalone='yes' ?>
-<map><string name="engine">edge</string><boolean name="agree" value="true" /><boolean name="logText" value="true" /><int name="scale" value="100" /></map>
+<map><string name="engine">edge</string><boolean name="agree" value="true" /><boolean name="logText" value="true" /><boolean name="testEntire" value="true" /><int name="scale" value="100" /></map>
 EOF
 adb push /tmp/s.xml /sdcard/s.xml >/dev/null
 adb shell "run-as app.qingyi cp /sdcard/s.xml shared_prefs/s.xml" || adb shell "cat /sdcard/s.xml | run-as app.qingyi sh -c 'cat > shared_prefs/s.xml'"

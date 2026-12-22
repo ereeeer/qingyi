@@ -92,7 +92,7 @@ class CaptureService : Service() {
                 }
                 bmp!!.copyPixelsFromBuffer(plane.buffer)
                 Frames.written(bmp!!)
-                if (OverlayService.instance?.sawItself(bmp!!, it.width) == true) {
+                if (!getSharedPreferences("s", 0).getBoolean("testEntire", false) && OverlayService.instance?.sawItself(bmp!!, it.width) == true) {
                     Handler(Looper.getMainLooper()).post {
                         OverlayService.instance?.hide()
                         android.widget.Toast.makeText(this, "录到了自己：请重新开始并选“单个应用”", android.widget.Toast.LENGTH_LONG).show()
