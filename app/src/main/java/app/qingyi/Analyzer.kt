@@ -11,6 +11,7 @@ import kotlin.math.abs
 
 private val clipped = java.util.Collections.synchronizedSet(HashSet<Int>())
 class Label(private val box: Rect, private val zh: String?, private val look: Style, private val size: Float, private val maxRight: Int) {
+    val hasText get() = !zh.isNullOrBlank()
     companion object { private val layouts = java.util.Collections.synchronizedMap(object : LinkedHashMap<String, Pair<StaticLayout, Int>>(256, 0.75f, true) {
         override fun removeEldestEntry(e: MutableMap.MutableEntry<String, Pair<StaticLayout, Int>>) = size > 512 }) }
     fun draw(c: Canvas) {

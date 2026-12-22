@@ -49,7 +49,7 @@ adb shell am force-stop app.qingyi; sleep 1
 adb shell "run-as app.qingyi mkdir -p shared_prefs"
 cat > /tmp/s.xml <<'EOF'
 <?xml version='1.0' encoding='utf-8' standalone='yes' ?>
-<map><string name="engine">edge</string><boolean name="agree" value="true" /><boolean name="logText" value="true" /><boolean name="testEntire" value="true" /><int name="scale" value="100" /></map>
+<map><string name="engine">edge</string><boolean name="agree" value="true" /><boolean name="logText" value="true" /><boolean name="testEntire" value="true" /><int name="scale" value="100" /><int name="autoRecord" value="30" /></map>
 EOF
 adb push /tmp/s.xml /sdcard/s.xml >/dev/null
 adb shell "run-as app.qingyi cp /sdcard/s.xml shared_prefs/s.xml" || adb shell "cat /sdcard/s.xml | run-as app.qingyi sh -c 'cat > shared_prefs/s.xml'"
@@ -95,8 +95,8 @@ adb shell am start -n app.qingyi/.TestPageActivity
 sleep 8
 shot 07-english-page; dump 07-english-page
 
-# 6) app recorder (composite with overlay) + screenrecord
-adb shell input tap 950 1380; sleep 2; shot 07b-recording
+# 6) app built-in recorder auto-starts when >=3 translated labels (autoRecord=30s); screenrecord is secondary
+sleep 4; shot 07b-recording
 adb shell screenrecord --time-limit 25 /sdcard/qingyi-test.mp4 &
 REC=$!
 sleep 1
@@ -110,7 +110,9 @@ sleep 3
 shot 09-after-scroll
 wait $REC || true
 adb pull /sdcard/qingyi-test.mp4 test-output/ || true
-adb shell input tap 950 1380; sleep 3
+# wait for built-in recorder to auto-stop and save
+for i in $(seq 1 12); do adb shell ls /sdcard/Movies/Qingyi/ 2>/dev/null | grep -q mp4 && break; sleep 3; done
+sleep 2
 adb shell ls -la /sdcard/Movies/Qingyi/ > test-output/movies.txt || true
 for v in $(adb shell ls /sdcard/Movies/Qingyi/ 2>/dev/null | tr -d '\r'); do adb pull "/sdcard/Movies/Qingyi/$v" test-output/qingyi-overlay.mp4 || true; done
 
@@ -119,4 +121,6 @@ adb shell "run-as app.qingyi cat files/run.log" > test-output/qingyi-run.log 2>/
 adb shell dumpsys activity activities > test-output/activity.txt || true
 ls -la test-output/
 if grep -q "FATAL EXCEPTION" test-output/logcat.txt && grep -A5 "FATAL EXCEPTION" test-output/logcat.txt | grep -q "app.qingyi"; then echo "Qingyi crashed"; exit 1; fi
-echo "AUTO_TEST_OK"
+if [ ! -s test-output/qingyi-overlay.mp4 ]; then echo "FAIL: built-in recorder produced no qingyi-overlay.mp4"; exit 1; fi
+grep -q "已保存" test-output/qingyi-run.log || { echo "FAIL: run.log has no recorder saved line"; exit 1; }
+echo "AUTO_TEST_OK overlay=$(stat -c%s test-output/qingyi-overlay.mp4) bytes"

@@ -52,6 +52,7 @@ class OverlayService : AccessibilityService() {
 
     fun show(onClose: () -> Unit) {
         hide()
+        autoDone = false
         capturedVisible = true
         val m = Mirror(this)
         wm.addView(m, params(-1, 1, WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE).apply { gravity = Gravity.TOP })
@@ -68,11 +69,16 @@ class OverlayService : AccessibilityService() {
     private val tick = object : Runnable {
         override fun run() { if (recorder != null) { mirror?.invalidate(); main.postDelayed(this, 100) } }
     }
+    private var autoDone = false
+    private fun startRecord(f: Frame): Boolean {
+        if (recorder != null) return true
+        return try { recorder = Recorder(this, f.width, f.bitmap.height); rec?.text = "停录"; main.post(tick); true }
+        catch (e: Exception) { L.e("录屏启动", e); android.widget.Toast.makeText(this, "无法开始录制", 1).show(); false }
+    }
     private fun toggleRecord() {
         if (recorder != null) { stopRecord(); return }
         val f = mirror?.frame ?: return
-        try { recorder = Recorder(this, f.width, f.bitmap.height); rec?.text = "停录"; main.post(tick) }
-        catch (e: Exception) { L.e("录屏启动", e); android.widget.Toast.makeText(this, "无法开始录制", 1).show() }
+        startRecord(f)
     }
     private fun stopRecord() {
         val r = recorder ?: return
@@ -142,7 +148,16 @@ class OverlayService : AccessibilityService() {
 
     fun passwordFocused() = rootInActiveWindow?.findFocus(android.view.accessibility.AccessibilityNodeInfo.FOCUS_INPUT)?.isPassword == true
 
-    fun submit(f: Frame) { mirror?.let { it.frame = f; it.apply() } }
+    fun submit(f: Frame) {
+        mirror?.let { it.frame = f; it.apply() }
+        // 内置录屏不依赖悬浮层是否可见/是否点中按钮：有译文才自动开录（autoRecord=秒数，测试用），每帧直写合成画面
+        val secs = getSharedPreferences("s", 0).getInt("autoRecord", 0)
+        if (secs > 0 && !autoDone && recorder == null && f.labels.count { it.hasText } >= 3) {
+            if (startRecord(f)) { autoDone = true; L.i("录屏", "自动录制 ${secs} 秒，译文 ${f.labels.count { it.hasText }} 块")
+                main.postDelayed({ stopRecord() }, secs * 1000L) }
+        }
+        recorder?.add(f)
+    }
 
     inner class Mirror(c: Context) : View(c) {
         var frame: Frame? = null
@@ -163,7 +178,6 @@ class OverlayService : AccessibilityService() {
             c.drawBitmap(f.bitmap, src, src, null)
             for (l in f.labels) l.draw(c)
             c.restore()
-            recorder?.add(f)
             c.drawRect(40f, 80f, 64f, 104f, Paint().apply { color = Color.MAGENTA })
             c.drawRect(64f, 80f, 88f, 104f, Paint().apply { color = Color.GREEN })
             markX = at[0] + 40; markY = at[1] + 80
