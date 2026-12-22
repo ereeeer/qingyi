@@ -62,7 +62,8 @@ adb shell dumpsys accessibility > test-output/accessibility.txt || true
 # 3) open main, tap start test (scroll until visible)
 adb shell am start -n app.qingyi/.MainActivity; sleep 4
 shot 01-launch; dump 01-launch
-for i in 1 2 3 4 5 6; do
+for i in 1 2 3 4 5 6 7 8; do
+  tap_any "Wait" "Close app" || true; sleep 1
   adb shell input tap 540 2097; sleep 3
   dump 01b-after-tap
   if grep -qi "Start now" test-output/01b-after-tap.xml; then break; fi
