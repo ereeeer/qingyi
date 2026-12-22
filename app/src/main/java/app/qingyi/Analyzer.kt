@@ -10,7 +10,7 @@ import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import kotlin.math.abs
 
 private val clipped = java.util.Collections.synchronizedSet(HashSet<Int>())
-class Label(private val box: Rect, private val zh: String?, private val look: Style, private val size: Float, private val maxRight: Int) {
+class Label(private val box: Rect, private val zh: String?, private val look: Style, private val size: Float, private val maxRight: Int, private val edge: Int = 0) {
     val hasText get() = !zh.isNullOrBlank()
     companion object { private val layouts = java.util.Collections.synchronizedMap(object : LinkedHashMap<String, Pair<StaticLayout, Int>>(256, 0.75f, true) {
         override fun removeEldestEntry(e: MutableMap.MutableEntry<String, Pair<StaticLayout, Int>>) = size > 512 }) }
@@ -29,17 +29,25 @@ class Label(private val box: Rect, private val zh: String?, private val look: St
         while (built.height > box.height() + 6 && paint.textSize > size * 0.8f) { paint.textSize -= 1f; built = build(1.0f) }
         layout = built; layouts[cacheKey] = layout to width }
         // 遮罩略外扩盖住残笔；左侧只扩 2px，避免压到图标
+        // 边缘半截段落（edge!=0）：遮罩与译文严格裁在可见切片内，不越界盖邻段、不露半截遮罩
+        c.save()
+        if (edge != 0) c.clipRect(box.left - 2, box.top, maxOf(maxRight, box.left + width) + 4, box.bottom)
         c.drawRect(box.left - 2f, box.top - 5f, maxOf(maxRight, box.left + width) + 4f,
             maxOf(box.bottom, box.top + layout.height) + 5f, Paint().apply { color = look.paper })
-        val top = box.top + maxOf(0, (box.height() - layout.height) / 2)
-        c.save(); c.translate(box.left.toFloat(), top.toFloat()); layout.draw(c); c.restore()
+        // 上边缘半截贴底、下边缘半截贴顶，露出的那部分与原文同侧对齐
+        val top = when {
+            edge < 0 -> box.bottom - layout.height
+            edge > 0 -> box.top
+            else -> box.top + maxOf(0, (box.height() - layout.height) / 2)
+        }
+        c.translate(box.left.toFloat(), top.toFloat()); layout.draw(c); c.restore()
     }
 }
 class Frame(val bitmap: Bitmap, val width: Int, val time: Long, val labels: List<Label>, val black: Boolean)
 
 /** 所有状态只在采集线程读写。每一帧都在当前画面里重新定位文字块。 */
 class Analyzer(private val app: Context, private val io: Handler, private val emit: (Frame) -> Unit) {
-    private class Item(val key: String, val text: String, val box: Rect, val sig: IntArray, val style: Style, val line: Float, val room: Int) { var error = 0f; var lostAt = 0L; var tracked = true }
+    private class Item(val key: String, val text: String, val box: Rect, val sig: IntArray, val style: Style, val line: Float, val room: Int, val edge: Int = 0) { var error = 0f; var lostAt = 0L; var tracked = true }
     private val ocr = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     private val translator = Translator(app) { io.post { publish(); schedule() } }
     private var items = listOf<Item>()
@@ -60,7 +68,10 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
         last = b; width = w; time = t; seq++
         prepare(b)
         estimateShift(b.height)
-        if (abs(shift) > 180) items = emptyList() // 快滑位移不可靠：清旧块等无障碍重新锁定，宁缺勿错位
+        // 快滑不清表（旧版清表导致完整率瞬间归零）：先让签名跟踪逐块验证，
+        // 验证不过的块按整屏位移短暂跟随（publish 限 350ms），等无障碍整表重锁纠正。
+        // 权衡：位移估计错时可能短暂旧位，但 350ms 内必被权威坐标替换，不会长期残留错位。
+        if (abs(shift) > 180 && items.isNotEmpty()) L.i("快滑", "位移 $shift，保留 ${items.size} 块跟随重锁")
         val start = System.nanoTime(); val before = items.size
         items = items.filter { item ->
             if (track(b, item)) { item.lostAt = 0L; item.tracked = true; true }
@@ -68,8 +79,7 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                 item.tracked = false
                 val now = System.currentTimeMillis()
                 if (item.lostAt == 0L) item.lostAt = now
-                // 过期块不绘制（publish 只画 tracked），只短暂保留等重新锁定；位移大时直接清掉防残留错位
-                if (now - item.lostAt < 120 && abs(shift) <= 120) { item.box.offset(0, shift); item.box.top in -item.box.height()..b.height } else false
+                if (now - item.lostAt < 350) { item.box.offset(0, shift); item.box.bottom > 0 && item.box.top < b.height } else false
             }
         }
         val kept = ArrayList<Item>()
@@ -88,7 +98,13 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
     private var lastScan = 0L
     private fun schedule() {
         io.removeCallbacks(later)
-        io.postDelayed(later, if (System.currentTimeMillis() - lastScan > 1500) 0L else 250L)
+        // 跟踪块太少（快滑后）时尽快无障碍重锁，缩短跟随窗口；平时 250ms 省电
+        val urgent = items.count { it.tracked } < 3
+        io.postDelayed(later, when {
+            System.currentTimeMillis() - lastScan > 1500 -> 0L
+            urgent -> 60L
+            else -> 250L
+        })
     }
 
     private fun publish() {
@@ -98,10 +114,12 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
             if (b.getPixel(x, y) and 0xF0F0F0 != 0) black = false
         val sizes = tiers(items.map { it.line })
         val scale = app.getSharedPreferences("s", 0).getInt("scale", 100) / 100f
-        val labels = items.filter { it.tracked }.map {
+        val nowMs = System.currentTimeMillis()
+        // tracked 正常画；刚丢失的块 350ms 内按位移跟随画，避免快滑瞬间全屏消失
+        val labels = items.filter { it.tracked || (it.lostAt != 0L && nowMs - it.lostAt < 350) }.map {
             // 同一行右侧有别的文字块时不越过它
             val next = items.filter { o -> o !== it && o.box.left >= it.box.right && o.box.top < it.box.bottom && o.box.bottom > it.box.top }.minOfOrNull { o -> o.box.left - 8 }
-            Label(Rect(it.box), translator.cache[it.key], it.style, sizes(it.line) * scale, minOf(it.box.right + it.room, next ?: width))
+            Label(Rect(it.box), translator.cache[it.key], it.style, sizes(it.line) * scale, minOf(it.box.right + it.room, next ?: width), it.edge)
         }.toMutableList()
         translator.error?.let { labels.add(Label(Rect(24, 420, width - 24, 640), it, Style(Color.WHITE, Color.RED, false), 40f, width - 24)) }
         emit(Frame(b, width, time, labels, black))
@@ -127,10 +145,14 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
             if (t.count { it in 'a'..'z' || it in 'A'..'Z' } < 3) return@mapNotNull null
             val r = Rect(r0); if (!r.intersect(0, 0, width, shot.height) || r.height() < 20 || r.width() < 40) return@mapNotNull null
             if (r.top <= 3 && r.height() < 200) return@mapNotNull null
+            // 边缘半截：可见不足整段 45% 就整段不画（露出的原文是半截，盖半截遮罩更难看），
+            // 滑进来够多后下一轮重锁自然补上；够多的标记 edge，绘制时裁齐在可见切片内
+            val edge = when { r0.top < 0 -> -1; r0.bottom > shot.height -> 1; else -> 0 }
+            if (edge != 0 && r.height() < r0.height() * 0.45f) return@mapNotNull null
             var key = t.lowercase().filter { it.isLetterOrDigit() }
             (items.map { it.key } + translator.cache.keys).firstOrNull { similar(it, key) }?.let { key = it }
             val style = Style.sample(shot, r)
-            Item(key, t, r, signature(r), style, 64f, Style.room(shot, r, width, style.paper))
+            Item(key, t, r, signature(r), style, 64f, Style.room(shot, r, width, style.paper), edge)
         }.distinctBy { it.key }.sortedBy { it.box.top }
         if (a11y.size >= 3) {
             items = a11y
