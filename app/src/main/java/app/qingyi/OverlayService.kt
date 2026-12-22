@@ -17,6 +17,8 @@ class OverlayService : AccessibilityService() {
     private var close: Button? = null
     private var rec: Button? = null
     private var recorder: Recorder? = null
+    private val recExec = java.util.concurrent.Executors.newSingleThreadExecutor()
+    @Volatile private var recBusy = false
     @Volatile var unstable = false
     private var skipStat = false
     @Volatile var shade = false
@@ -81,7 +83,7 @@ class OverlayService : AccessibilityService() {
             val debuggable = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
             val autoSec = getSharedPreferences("s", MODE_PRIVATE).getInt("autoRecord", 0)
             if (debuggable && autoSec > 0) {
-                L.i("录屏", "debug自动录制将在6秒后开始，${autoSec}秒后停录并停止会话")
+                L.i("录屏", "debug自动录制将在${getSharedPreferences("s", MODE_PRIVATE).getInt("recordDelaySec", 6)}秒后开始，${autoSec}秒后停录并停止会话")
                 main.postDelayed({ stopRecord(); onClose() }, autoSec * 1000L)
             }
         } catch (e: Exception) {
@@ -102,6 +104,7 @@ class OverlayService : AccessibilityService() {
     private fun stopRecord() {
         val r = recorder ?: return
         recorder = null; rec?.text = "录制"
+        runCatching { recExec.submit { }.get(3, java.util.concurrent.TimeUnit.SECONDS) }
         android.widget.Toast.makeText(this, r.stop(mirror?.frame?.seq ?: 0), 1).show()
     }
 
@@ -262,7 +265,9 @@ class OverlayService : AccessibilityService() {
                 if (keys.isNotEmpty()) Translator.shown?.drawn(keys)
             }
             c.restore()
-            recorder?.add(f)
+            // 录制移出 UI 主线程：忙时丢帧，不拖死 onDraw
+            val r = recorder
+            if (r != null && !recBusy) { recBusy = true; recExec.execute { try { r.add(f) } finally { recBusy = false } } }
             c.drawRect(40f, 80f, 64f, 104f, Paint().apply { color = Color.MAGENTA })
             c.drawRect(64f, 80f, 88f, 104f, Paint().apply { color = Color.GREEN })
             markX = at[0] + 40; markY = at[1] + 80
