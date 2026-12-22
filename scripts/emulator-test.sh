@@ -53,7 +53,7 @@ tap 854 1592; step "blind tap Start now"; sleep 4
 shot 06-after-start
 
 # rich English test page
-adb shell am start -n app.qingyi/.TestPageActivity
+adb shell am start -W -n app.qingyi/.TestPageActivity; sleep 3; adb shell dumpsys activity activities | grep -m1 -i "topResumedActivity\|ResumedActivity" || true
 step "A phase (no recording): first screen static 5s"
 sleep 5; shot 07-english-page
 step "A: slow swipe + settle 3s x2"

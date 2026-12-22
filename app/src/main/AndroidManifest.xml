@@ -6,7 +6,6 @@
     <activity android:name=".MainActivity" android:exported="true">
       <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
     </activity>
-    <activity android:name=".TestPageActivity" android:exported="true"/>
     <service android:name=".CaptureService" android:foregroundServiceType="mediaProjection" android:exported="false"/>
     <service android:name=".OverlayService" android:exported="true" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
       <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
