@@ -53,10 +53,25 @@ cat > /tmp/s.xml <<'EOF'
 EOF
 adb push /tmp/s.xml /sdcard/s.xml >/dev/null
 adb shell "run-as app.qingyi cp /sdcard/s.xml shared_prefs/s.xml" || adb shell "cat /sdcard/s.xml | run-as app.qingyi sh -c 'cat > shared_prefs/s.xml'"
-adb shell settings put secure enabled_accessibility_services app.qingyi/app.qingyi.OverlayService
 adb shell settings put secure accessibility_enabled 1
-sleep 4
+adb shell settings put secure enabled_accessibility_services app.qingyi/app.qingyi.OverlayService
+sleep 3
+adb shell settings get secure enabled_accessibility_services > test-output/a11y-setting.txt || true
 adb shell dumpsys accessibility > test-output/accessibility.txt || true
+# UI enable fallback (restricted settings may clear the setting)
+adb shell am start -n app.qingyi/.MainActivity; sleep 3
+tap_text "无障碍设置" || adb shell input tap 540 1970
+sleep 3; shot 00-a11y-settings; dump 00-a11y-settings
+tap_any "Installed apps" "已安装的应用" "Installed services" || true
+sleep 2; shot 00b-a11y-list; dump 00b-a11y-list
+tap_any "轻译验证版" "OverlayService" "qingyi" || true
+sleep 2; shot 00c-a11y-detail; dump 00c-a11y-detail
+tap_any "Use 轻译验证版" "Use service" "使用" "Off" || true
+sleep 2; shot 00d-a11y-toggle; dump 00d-a11y-toggle
+tap_any "Allow" "OK" "允许" "Turn on" || true
+sleep 2; shot 00e-a11y-allowed; dump 00e-a11y-allowed
+adb shell input keyevent 4; sleep 1; adb shell input keyevent 4; sleep 1
+adb shell dumpsys accessibility > test-output/accessibility2.txt || true
 
 # 3) open main, tap start test (scroll until visible)
 adb shell am start -n app.qingyi/.MainActivity; sleep 4
