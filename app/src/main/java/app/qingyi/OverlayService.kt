@@ -24,6 +24,7 @@ class OverlayService : AccessibilityService() {
     private var lastState = ""
     private var drawn = 0L
     @Volatile private var showAtMs = 0L
+    @Volatile private var autoRecordDone = false
     @Volatile private var markX = -1
     @Volatile private var markY = -1
 
@@ -81,12 +82,6 @@ class OverlayService : AccessibilityService() {
             val autoSec = getSharedPreferences("s", MODE_PRIVATE).getInt("autoRecord", 0)
             if (debuggable && autoSec > 0) {
                 L.i("录屏", "debug自动录制将在6秒后开始，${autoSec}秒后停录并停止会话")
-                val tryRec = object : Runnable { override fun run() {
-                    if (recorder != null) return
-                    if (mirror?.frame == null) { main.postDelayed(this, 5000); return }
-                    toggleRecord()
-                } }
-                main.postDelayed(tryRec, 6000)
                 main.postDelayed({ stopRecord(); onClose() }, autoSec * 1000L)
             }
         } catch (e: Exception) {
@@ -227,8 +222,9 @@ class OverlayService : AccessibilityService() {
     fun submit(f: Frame) { mirror?.let { it.frame = f; it.apply() }
         val debuggable = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
         val delaySec = getSharedPreferences("s", MODE_PRIVATE).getInt("recordDelaySec", 0)
-        if (debuggable && recorder == null && getSharedPreferences("s", MODE_PRIVATE).getInt("autoRecord", 0) > 0 && android.os.SystemClock.uptimeMillis() - showAtMs >= delaySec * 1000L) {
-            L.i("录屏", "debug首帧上屏，自动开始录制 帧#${f.seq}")
+        if (debuggable && !autoRecordDone && recorder == null && getSharedPreferences("s", MODE_PRIVATE).getInt("autoRecord", 0) > 0 && android.os.SystemClock.uptimeMillis() - showAtMs >= delaySec * 1000L) {
+            autoRecordDone = true
+            L.i("录屏", "debug到达录制延迟，自动开始录制 帧#${f.seq}")
             toggleRecord()
         }
     }
