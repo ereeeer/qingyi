@@ -17,7 +17,7 @@ class TestPageActivity : Activity() {
             setPadding(48, 36, 48, 80)
             setBackgroundColor(Color.WHITE)
         }
-        fun text(s: String, sp: Float, color: Int = Color.rgb(27, 30, 32), bold: Boolean = false, top: Int = 18, bg: Int? = null) {
+        fun addText(s: String, sp: Float, color: Int = Color.rgb(27, 30, 32), bold: Boolean = false, top: Int = 18, bg: Int? = null) {
             root.addView(TextView(this).apply {
                 text = s; textSize = sp; setTextColor(color)
                 if (bold) setTypeface(typeface, android.graphics.Typeface.BOLD)
@@ -25,10 +25,10 @@ class TestPageActivity : Activity() {
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = top }
             })
         }
-        text("The Morning Gazette", 30f, Color.WHITE, true, 0, Color.rgb(25, 28, 30))
-        text("Library opening hours change this week", 15f, Color.rgb(161, 161, 161))
-        text("Section note 1: small gray text should stay readable", 13f, Color.rgb(161, 161, 161))
-        text("Breaking: the city library opens a new reading room for everyone", 19f, Color.WHITE, true, 24, Color.rgb(38, 70, 83))
+        addText("The Morning Gazette", 30f, Color.WHITE, true, 0, Color.rgb(25, 28, 30))
+        addText("Library opening hours change this week", 15f, Color.rgb(161, 161, 161))
+        addText("Section note 1: small gray text should stay readable", 13f, Color.rgb(161, 161, 161))
+        addText("Breaking: the city library opens a new reading room for everyone", 19f, Color.WHITE, true, 24, Color.rgb(38, 70, 83))
         for (i in 1..27) {
             text("Story $i", 18f, bold = true, top = 34)
             text("Story $i paragraph: the quick brown fox jumps over the lazy dog near the river bank today.", 16f)
