@@ -163,12 +163,19 @@ class CaptureService : Service() {
                 Frames.written(bmp!!)
                 if (OverlayService.instance?.sawItself(bmp!!, it.width) == true) {
                     val mark = OverlayService.instance?.markDesc() ?: ""
-                    mainHandler.post {
-                        OverlayService.instance?.hide()
-                        android.widget.Toast.makeText(this, "录到了自己：请重新开始并选“单个应用”", android.widget.Toast.LENGTH_LONG).show()
-                        L.i("采集", "会话#$sessionId 录到自己($mark 画面=${it.width}x${it.height})，停止"); stopSelf()
+                    val fw = it.width; val fh = it.height
+                    val debuggable = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+                    if (debuggable) {
+                        // Emulator auto-test targets Qingyi's own debug page; anti-self-record would always fire.
+                        if (frames < 3) L.i("采集", "会话#$sessionId debug包录到自己($mark 画面=${fw}x${fh})，仅记录不停止")
+                    } else {
+                        mainHandler.post {
+                            OverlayService.instance?.hide()
+                            android.widget.Toast.makeText(this, "录到了自己：请重新开始并选“单个应用”", android.widget.Toast.LENGTH_LONG).show()
+                            L.i("采集", "会话#$sessionId 录到自己($mark 画面=${fw}x${fh})，停止"); stopSelf()
+                        }
+                        return@use
                     }
-                    return@use
                 }
                 analyzer.onFrame(bmp!!, it.width, it.timestamp)
             }
