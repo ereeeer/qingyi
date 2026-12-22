@@ -10,6 +10,7 @@ adb wait-for-device
 adb shell settings put global window_animation_scale 0
 adb shell settings put global transition_animation_scale 0
 adb shell settings put global animator_duration_scale 0
+adb shell settings put global hide_error_dialogs 1
 adb install -r "$APK" || exit 1
 shot() { adb exec-out screencap -p > "test-output/$1.png" || true; }
 step() { echo "[step] $*" | tee -a test-output/steps.txt; }
