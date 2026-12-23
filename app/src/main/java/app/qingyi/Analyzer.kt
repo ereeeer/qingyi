@@ -9,6 +9,7 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import kotlin.math.abs
+import java.util.Locale
 
 private val clipped = java.util.Collections.synchronizedSet(HashSet<Int>())
 private val overflowCount = java.util.concurrent.atomic.AtomicInteger()
@@ -52,7 +53,7 @@ class Frame(val bitmap: Bitmap, val width: Int, val time: Long, val seq: Int, va
 
 /** 所有状态只在采集线程读写。每一帧都在当前画面里重新定位文字块。 */
 class Analyzer(private val app: Context, private val io: Handler, private val emit: (Frame) -> Unit) {
-    private class Item(val key: String, val text: String, val box: Rect, val sig: IntArray, val style: Style, val line: Float, val room: Int) { var error = 0f; var miss = 0 }
+    private class Item(val key: String, val text: String, val box: Rect, val sig: IntArray, val style: Style, val line: Float, val room: Int) { var error = 0f; var miss = 0; var suspectDrift = false }
     private val ocr = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     private val translator = Translator(app) { io.post { publish(); schedule() } }
     init { Translator.shown = translator }
@@ -73,7 +74,6 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
     private var frames = 0; private var lostTrack = 0; private var lostOverlap = 0; private var holdCount = 0
     private var prepNs = 0L; private var trackNs = 0L; private var maxShift = 0; private var since = 0L
     private var skipShade = 0; private var skipUnstable = 0; private var skipBusy = 0; private var skipPwd = 0
-    private var ocrScale = 1f
     private var ocrDone = 0; private var ocrSumMs = 0L; private var ocrMaxMs = 0L
     private var totalFixed = 0; private var totalMiss = 0
     // 跟踪诊断：失跟块与重叠误删块的匹配误差分布、异常位移
@@ -90,6 +90,8 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
     private var styleLoggedAt = 0L
     private var bigSig = ""
     private var bigLoggedAt = 0L
+    private var driftLoggedAt = 0L
+    private var tierFrozenLoggedAt = 0L
 
     init { overflowCount.set(0); clipped.clear() }
 
@@ -121,6 +123,15 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
         tracked.sortedBy { it.error }.forEach { n ->
             if (kept.none { overlap(it.box, n.box) }) kept.add(n)
             else if (overlapErrors.size < 400) overlapErrors.add(n.error)
+        }
+        if (abs(shift) >= 300) {
+            // 单帧大位移：幸存旧块可能已漂移到别的行，标记为疑似漂移，停稳扫描时按原文内容复核
+            var marked = 0
+            for (n in kept) if (!n.suspectDrift) { n.suspectDrift = true; marked++ }
+            if (marked > 0 && System.currentTimeMillis() - driftLoggedAt > 2000) {
+                driftLoggedAt = System.currentTimeMillis()
+                L.i("跟踪", "单帧大位移 ${shift}px(帧seq=${seq})，标记疑似漂移旧块 ${marked} 个")
+            }
         }
         if (abs(shift) >= 400 || abs(shift - prevShift) >= 300) {
             abnormalShift++
@@ -222,27 +233,14 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
         val began = System.currentTimeMillis()
         service.snapshot { snap -> io.post {
         if (closed) { shot.recycle(); busy = false; return@post }
-        if (snap.pkg == app.packageName && snap.texts.any { it.second.contains("开始测试") || it.second.contains("保存设置") }) {
-            L.i("识别", "#$id 跳过：当前是轻译设置页，不扫残留")
-            shot.recycle(); busy = false; io.postDelayed(later, 500); return@post
-        }
         var fixed = 0
         val ocrBegan = System.currentTimeMillis()
-        val scaleUsed = ocrScale
-        val ocrBmp = if (scaleUsed < 0.99f) Bitmap.createScaledBitmap(shot, maxOf(1,(shot.width*scaleUsed).toInt()), maxOf(1,(shot.height*scaleUsed).toInt()), true) else shot
-        ocr.process(InputImage.fromBitmap(ocrBmp, 0))
+        ocr.process(InputImage.fromBitmap(shot, 0))
             .addOnSuccessListener({ io.post(it) }) { result ->
                 val ocrMs = System.currentTimeMillis() - ocrBegan
                 val totalMs = System.currentTimeMillis() - began
                 val lag = seq - at
                 ocrDone++; ocrSumMs += ocrMs; ocrMaxMs = maxOf(ocrMaxMs, ocrMs)
-                // 自适应降尺寸：真机 OCR ~120ms 不触发；模拟器慢时逐级降，缓解堵死
-                ocrScale = when { ocrMs > 8000 -> 0.35f; ocrMs > 4000 -> minOf(ocrScale, 0.5f); ocrMs > 1500 -> minOf(ocrScale, 0.7f); ocrMs < 600 && ocrScale < 1f -> minOf(1f, ocrScale + 0.15f); else -> ocrScale }
-                if (ocrScale != scaleUsed) L.i("识别", "#$id OCR耗时=${ocrMs}ms 输入缩放 $scaleUsed->$ocrScale")
-                if (result.text.contains("保存设置") || result.text.contains("开始测试") || result.text.contains("智谱")) {
-                    L.i("识别", "#$id 跳过：shot 是设置页旧帧，与快照时序不一致，不扫残留")
-                    return@addOnSuccessListener
-                }
                 if (shot.width != last!!.width || shot.height != last!!.height) {
                     L.i("识别", "#$id 尺寸变化丢弃结果 shot=${shot.width}x${shot.height} now=${last!!.width}x${last!!.height} 耗时=${totalMs}ms")
                     return@addOnSuccessListener
@@ -250,7 +248,8 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                 val live = sums
                 sums = shotSums
                 val area = snap.content
-                var rawLines = 0; var dropGarbled = 0; var dropEdge = 0; var dropArea = 0; var dropTiny = 0
+                val avoidRects = OverlayService.avoidRectsSnapshot().map { Rect(it).apply { offset(-service.frameLeft, -service.frameTop) } }
+                var rawLines = 0; var dropGarbled = 0; var dropEdge = 0; var dropArea = 0; var dropTiny = 0; var dropOccluded = 0
                 var trimLead = 0; var lowContrast = 0
                 val filterSamples = ArrayList<String>(3)
                 fun filterSample(reason: String, b: Rect, t: String) { if (filterSamples.size < 3) filterSamples.add("$reason${b.toShortString()} ${L.preview(t, 30)}") }
@@ -258,21 +257,20 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                 class L1(val text: String, val box: Rect, val style: Style)
                 val rows = result.textBlocks.flatMap { it.lines }.mapNotNull { l ->
                     rawLines++
-                    val rawBox = l.boundingBox ?: run { dropTiny++; return@mapNotNull null }
-                    val b = if (scaleUsed < 0.99f) Rect((rawBox.left/scaleUsed).toInt(), (rawBox.top/scaleUsed).toInt(), (rawBox.right/scaleUsed).toInt(), (rawBox.bottom/scaleUsed).toInt()) else rawBox
+                    val b = l.boundingBox ?: run { dropTiny++; return@mapNotNull null }
                     if (garbled(l.text)) {
                         dropGarbled++
                         if (garbledSamples.size < 2) garbledSamples.add(L.preview(l.text, 50))
                         return@mapNotNull null
                     }
+                    if (avoidRects.isNotEmpty() && isOccludedByOverlay(b, avoidRects)) { dropOccluded++; filterSample("遮挡", b, l.text); return@mapNotNull null }
                     if (b.top <= 3 || b.bottom >= shot.height - 3) { dropEdge++; filterSample("贴边", b, l.text); return@mapNotNull null }
                     if (area != null && area.contains(b.centerX(), b.centerY()) && (b.top <= area.top + 6 || b.bottom >= area.bottom - 6)) { dropArea++; filterSample("滚边", b, l.text); return@mapNotNull null }
                     val r = Rect(b)
                     if (!r.intersect(0, 0, width, shot.height) || r.height() < 8) { dropTiny++; return@mapNotNull null }
                     var t = l.text
                     val e = l.elements
-                    fun scaledBox(r: Rect?) = if (r == null || scaleUsed >= 0.99f) r else Rect((r.left/scaleUsed).toInt(), (r.top/scaleUsed).toInt(), (r.right/scaleUsed).toInt(), (r.bottom/scaleUsed).toInt())
-                    val a0 = scaledBox(e.getOrNull(0)?.boundingBox); val a1 = scaledBox(e.getOrNull(1)?.boundingBox)
+                    val a0 = e.getOrNull(0)?.boundingBox; val a1 = e.getOrNull(1)?.boundingBox
                     if (a0 != null && a1 != null && e[0].text.length <= 2 && a1.left - a0.right > a0.height() * 0.6f) {
                         r.left = a1.left; t = t.removePrefix(e[0].text).trim(); trimLead++
                     }
@@ -364,32 +362,61 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                 val now = last!!
                 val trackedNow = whole.filter { track(now, it) }
                 val dropMoved = whole.size - trackedNow.size
-                // 已译区域锁定：只有新段落明显更完整（多 40% 以上文字）才替换
+                // 已译区域锁定：只有新段落明显更完整（多 40% 以上文字）才替换；
+                // 且新旧原文必须是同一段文字，否则视为漂移到别的行的错行旧块，不再锁死新段。
                 val lockSamples = ArrayList<String>(3)
+                val staleBlocks = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Item, Boolean>())
+                val staleSegs = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Item, Boolean>())
+                var deferStale = 0
+                fun sameAs(old: Item, n: Item): Boolean {
+                    if (!isSameSourceText(old.text, n.text)) return false
+                    // 大位移后疑似漂移的旧块：只有原文完全一致才继续锁定
+                    if (old.suspectDrift && normSource(old.text) != normSource(n.text)) return false
+                    return true
+                }
                 val accepted = trackedNow.filter { n ->
-                    val blockers = items.filter { Rect.intersects(it.box, n.box) }
-                    val ok = blockers.all { old -> !translator.cache.containsKey(old.key) || n.key.length > old.key.length * 1.4 ||
-                        !(similar(old.key, n.key) || old.key.contains(n.key) || n.key.contains(old.key)) }
+                    val blockers = items.filter { Rect.intersects(it.box, n.box) && translator.cache.containsKey(it.key) }
+                    val stale = blockers.filter { !sameAs(it, n) }
+                    val sameLocks = blockers.filter { sameAs(it, n) }
+                    if (stale.isNotEmpty()) {
+                        if (lag > 0) {
+                            // 刚停稳的滞后帧：先不替换，等下一帧清晰扫描确认，避免滑动余震期误删
+                            deferStale++
+                            if (lockSamples.size < 3) lockSamples.add("${n.box.toShortString()} 新=${L.preview(n.text, 30)} 错行旧块待确认=${L.preview(stale[0].text, 30)}")
+                            return@filter false
+                        }
+                        // 同位仍有同源旧块时，沿用原“明显更完整才替换”规则
+                        val okStale = sameLocks.all { n.key.length > it.key.length * 1.4 }
+                        if (okStale) { staleBlocks.addAll(stale); staleSegs.add(n) }
+                        return@filter okStale
+                    }
+                    val ok = sameLocks.all { n.key.length > it.key.length * 1.4 }
                     if (!ok && lockSamples.size < 3) {
-                        val old = blockers.firstOrNull { translator.cache.containsKey(it.key) && n.key.length <= it.key.length * 1.4 }
+                        val old = sameLocks.firstOrNull { n.key.length <= it.key.length * 1.4 }
                         lockSamples.add("${n.box.toShortString()} 新=${L.preview(n.text, 30)} 被已译旧块锁住=${old?.let { L.preview(it.text, 30) } ?: "?"}")
                     }
                     ok
                 }
                 val dropLocked = trackedNow.size - accepted.size
-                val replacing = accepted.filter { n -> items.any { translator.cache.containsKey(it.key) && Rect.intersects(it.box, n.box) } }
+                // 错行替换已在停稳清晰帧直接完成，不再走二次确认
+                val replacing = accepted.filter { n -> n !in staleSegs && items.any { translator.cache.containsKey(it.key) && Rect.intersects(it.box, n.box) } }
                 val waiting = replacing.filter { it.key !in unconfirmed }
                 unconfirmed = replacing.map { it.key }.toSet()
                 if (waiting.isNotEmpty()) { L.i("确认帧", "扫描#$id ${waiting.size} 段待复核"); schedule() }
                 val ready = accepted.filter { it !in waiting }.filter { n -> translator.cache.containsKey(n.key) ||
                     items.none { translator.cache.containsKey(it.key) && Rect.intersects(it.box, n.box) } }
-                items = items.filter { old -> ready.none { Rect.intersects(it.box, old.box) } } + ready
+                val staleReady = accepted.filter { it in staleSegs }
+                val staleRemoved = items.count { it in staleBlocks }
+                items = items.filter { old -> old !in staleBlocks && staleReady.none { Rect.intersects(it.box, old.box) } && ready.none { Rect.intersects(it.box, old.box) } } + ready.filter { r -> staleReady.none { Rect.intersects(it.box, r.box) } } + staleReady
+                // 停稳清晰帧上与新段同源的疑似漂移块，说明仍在原位，解除漂移标记
+                if (lag == 0) for (n in trackedNow) for (old in items) if (old.suspectDrift && Rect.intersects(old.box, n.box) && isSameSourceText(old.text, n.text)) old.suspectDrift = false
+                if (deferStale > 0) schedule()
                 translator.request((accepted + items).associate { it.key to it.text }, id)
                 val sampleNote = buildString {
                     if (garbledSamples.isNotEmpty()) append(" 乱码样本=${garbledSamples.joinToString("; ")}")
                     if (splitSamples.isNotEmpty()) append(" 断行样本=${splitSamples.joinToString("; ")}")
                 }
-                L.i("识别", "#$id OCR=${ocrMs}ms(总${totalMs}ms,滞后${lag}帧) 原始=${result.textBlocks.size}块/${rawLines}行 过滤[乱码=$dropGarbled,贴边=$dropEdge,滚边=$dropArea,过小=$dropTiny,少字=$dropNoAlpha] 去前缀=$trimLead 低对比=$lowContrast -> ${rows.size}行合${groups.size}段(断行:行距=$splitGap/字号=$splitSize/样式=$splitStyle/缩进=$splitIndent)$sampleNote")
+                L.i("识别", "#$id OCR=${ocrMs}ms(总${totalMs}ms,滞后${lag}帧) 原始=${result.textBlocks.size}块/${rawLines}行 过滤[乱码=$dropGarbled,贴边=$dropEdge,滚边=$dropArea,过小=$dropTiny,少字=$dropNoAlpha,遮挡=$dropOccluded] 去前缀=$trimLead 低对比=$lowContrast -> ${rows.size}行合${groups.size}段(断行:行距=$splitGap/字号=$splitSize/样式=$splitStyle/缩进=$splitIndent)$sampleNote")
                 val pkgTag = snap.pkg ?: if (snap.rootNull) "空根" else "未知"
                 val missNote = if (missSamples.isNotEmpty()) " 样本=${missSamples.joinToString("; ")}" else ""
                 L.i("无障碍", "包=$pkgTag 节点=${snap.nodes}${if (snap.truncated) "(超600截断)" else ""} 控件文字 ${snap.texts.size}(超长跳过=${snap.overLong}) 耗时=${snap.ms}ms，纠正 $fixed 处，未命中[无框=$missNoBox/长差=$missLen/低似=$missSim]$missNote，滚动区 ${snap.content?.toShortString()}")
@@ -400,7 +427,7 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                 val lockNote = if (allowSample && lockSamples.isNotEmpty()) { sampleUsed = true; " 锁定样本=${lockSamples.joinToString("; ")}" } else ""
                 if (sampleUsed) filterSampleAt = nowMs
                 if (dropEdge + dropArea + dropNoAlpha > 0) L.i("识别", "#$id 过滤明细：贴边=$dropEdge 滚边=$dropArea 少字=$dropNoAlpha$filterNote")
-                L.i("锁定", "扫描#$id 采用新段 ${ready.size}，等待替换 ${accepted.size - ready.size}，子串去重 $subDedup，滞后失跟 $dropMoved，锁定拦截 $dropLocked，现有 ${items.size}$lockNote")
+                L.i("锁定", "扫描#$id 采用新段 ${ready.size}，等待替换 ${accepted.size - ready.size}，子串去重 $subDedup，滞后失跟 $dropMoved，锁定拦截 $dropLocked，错行解锁=${staleRemoved}(采纳${staleReady.size})，错行待确认=${deferStale}，现有 ${items.size}$lockNote")
                 // 取色 / 粗细 / 右借位：异常时或每 5 秒抽样一次
                 if (found.isNotEmpty()) {
                     val odd = found.filter { it.style.lowContrast || it.style.bold || it.room < 12 }
@@ -414,7 +441,7 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                 publish()
             }
             .addOnFailureListener({ io.post(it) }) { L.e("识别失败", "扫描#$id", it) }
-            .addOnCompleteListener({ io.post(it) }) { busy = false; if (ocrBmp !== shot) ocrBmp.recycle(); shot.recycle(); if (at != seq) schedule() }
+            .addOnCompleteListener({ io.post(it) }) { busy = false; shot.recycle(); if (at != seq) schedule() }
         } }
     }
 
@@ -430,6 +457,66 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
 
     private fun hex(c: Int) = String.format(java.util.Locale.US, "#%06X", c and 0xFFFFFF)
 
+    private val DIGITS_RE = Regex("""\d+""")
+    private val NON_ALNUM_RE = Regex("""[^a-z0-9\u4e00-\u9fff]+""")
+
+    private fun normSource(raw: String) = raw.lowercase(Locale.US).replace(NON_ALNUM_RE, "")
+
+    /** 判定新旧两段 OCR 文本是否为同一原文（容忍大小写、标点及少量 OCR 抖动，拒绝串行模板撞车） */
+    private fun isSameSourceText(oldRaw: String, newRaw: String): Boolean {
+        val a = normSource(oldRaw)
+        val b = normSource(newRaw)
+        if (a.isEmpty() || b.isEmpty()) return false
+        if (a == b) return true
+        // 1. 关键数字强校验：避免 "382 points ... 149 comments" 被 "95 points ... 10 comments" 误锁
+        val da = DIGITS_RE.findAll(oldRaw).map { it.value }.toList()
+        val db = DIGITS_RE.findAll(newRaw).map { it.value }.toList()
+        if (da.isNotEmpty() && db.isNotEmpty() && da != db) {
+            val overlap = da.count { it in db }
+            if (overlap == 0 || overlap * 2 < maxOf(da.size, db.size)) return false
+        }
+        // 2. 子串包含，需短串占比足够高
+        val shorter = minOf(a.length, b.length)
+        val longer = maxOf(a.length, b.length)
+        if (shorter >= 6 && (a.contains(b) || b.contains(a)) && shorter.toFloat() / longer >= 0.65f) return true
+        // 3. 归一化编辑相似度
+        val dist = levenshtein(a, b, maxAllowed = (longer * 0.30f).toInt().coerceAtLeast(2))
+        val sim = 1f - dist.toFloat() / longer
+        return sim >= 0.72f
+    }
+
+    private fun levenshtein(a: String, b: String, maxAllowed: Int): Int {
+        if (abs(a.length - b.length) > maxAllowed) return maxAllowed + 1
+        var prev = IntArray(b.length + 1) { it }
+        var curr = IntArray(b.length + 1)
+        for (i in 1..a.length) {
+            curr[0] = i
+            var rowMin = i
+            val ca = a[i - 1]
+            for (j in 1..b.length) {
+                val cost = if (ca == b[j - 1]) 0 else 1
+                val v = minOf(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+                curr[j] = v
+                if (v < rowMin) rowMin = v
+            }
+            if (rowMin > maxAllowed) return maxAllowed + 1
+            val tmp = prev; prev = curr; curr = tmp
+        }
+        return prev[b.length]
+    }
+
+    /** 文字框中心落在第三方悬浮窗内，或被其覆盖面积 >= 25%，视为被遮挡。 */
+    private fun isOccludedByOverlay(box: Rect, avoids: List<Rect>): Boolean {
+        val area = box.width().toLong() * box.height()
+        if (area <= 0) return false
+        val t = Rect()
+        for (a in avoids) {
+            if (a.contains(box.centerX(), box.centerY())) return true
+            if (t.setIntersect(box, a) && t.width().toLong() * t.height() * 4 >= area) return true
+        }
+        return false
+    }
+
     private fun overlap(a: Rect, b: Rect): Boolean {
         val r = Rect()
         return r.setIntersect(a, b) && r.height() * 2 > minOf(a.height(), b.height())
@@ -438,16 +525,22 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
     private var large = 0f
     /** 按原文行高分两级；变化超过 8% 才更新，避免字号跳动。大标题保留自身大小。 */
     private fun tiers(lines: List<Float>): (Float) -> Float {
-        if (lines.isNotEmpty()) {
+        // 已建立档位后，只剩 1~3 行的过渡帧（弹输入法、切页）不更新档位，避免冲乱大小两级字号
+        val frozen = lines.isNotEmpty() && small > 0f && lines.size < 4
+        if (frozen && System.currentTimeMillis() - tierFrozenLoggedAt > 3000) {
+            tierFrozenLoggedAt = System.currentTimeMillis()
+            L.i("字号档", "少样本冻结：本帧行高 ${lines.size} 个(<4)，保持 小档 ${"%.1f".format(Locale.US, small)} 大档 ${"%.1f".format(Locale.US, large)}")
+        }
+        if (lines.isNotEmpty() && !frozen) {
             val v = lines.sorted()
             var lo = v[v.size / 4]; var hi = v[v.size * 3 / 4]
             if (hi < lo * 1.18f) { lo = v[v.size / 2]; hi = lo }
             val oldS = small; val oldL = large
-            if (abs(lo - small) > small * 0.12f) small = lo
-            if (abs(hi - large) > large * 0.12f) large = hi
+            if (abs(lo - small) > small * 0.08f) small = lo
+            if (abs(hi - large) > large * 0.08f) large = hi
             if (small != oldS || large != oldL) {
                 fun f(x: Float) = "%.1f".format(java.util.Locale.US, x)
-                val kind = if (oldS == 0f && oldL == 0f) "建立" else "变化(超过12%阈值)"
+                val kind = if (oldS == 0f && oldL == 0f) "建立" else "变化(超过8%阈值)"
                 L.i("字号档", "档位$kind：小档 ${f(oldS)}->${f(small)} 大档 ${f(oldL)}->${f(large)}，本帧行高 ${v.size} 个 四分位=${f(lo)}/${f(hi)} 行高范围=${f(v.first())}~${f(v.last())}")
             }
         }

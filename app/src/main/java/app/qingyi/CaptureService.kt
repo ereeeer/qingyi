@@ -10,7 +10,25 @@ import android.media.projection.*
 import android.os.*
 
 class CaptureService : Service() {
-    companion object { private var sessionSeq = 0; @Volatile var instance: CaptureService? = null; @Volatile var running = false }
+    companion object {
+        private var sessionSeq = 0
+        const val ACTION_STOP = "app.qingyi.action.STOP"
+        const val ACTION_TOGGLE_RECORD = "app.qingyi.action.TOGGLE_RECORD"
+        const val ACTION_STATE_CHANGED = "app.qingyi.action.STATE_CHANGED"
+        const val EXTRA_FROM = "from"
+        private const val NOTIF_ID = 1
+        private const val CHANNEL_ID = "c"
+        @Volatile var running = false
+        @Volatile var recording = false
+        @Volatile private var alive: CaptureService? = null
+
+        /** 悬浮窗、通知栏、主页统一经此入口控制会话；服务未运行时不主动拉起服务。 */
+        fun sendAction(ctx: android.content.Context, action: String, from: String) {
+            if (!running && alive == null) { L.i("操作", "忽略 ${action}（来源=${from}）：当前没有运行中的会话"); return }
+            runCatching { ctx.startService(Intent(ctx, CaptureService::class.java).setAction(action).putExtra(EXTRA_FROM, from)) }
+                .onFailure { L.e("操作", "发送控制指令失败 ${action}", it) }
+        }
+    }
     private var sessionId = 0
     private var startedAt = 0L
     private var lastFrameAt = 0L
@@ -53,23 +71,81 @@ class CaptureService : Service() {
 
     override fun onBind(i: Intent?): IBinder? = null
 
+    private fun servicePi(action: String, req: Int): PendingIntent = PendingIntent.getService(this, req,
+        Intent(this, CaptureService::class.java).setAction(action).putExtra(EXTRA_FROM, "通知栏"),
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+
+    private fun buildNotification(): Notification {
+        val openPi = PendingIntent.getActivity(this, 10, Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        return Notification.Builder(this, CHANNEL_ID).setSmallIcon(android.R.drawable.ic_menu_view)
+            .setContentTitle("轻译验证版运行中")
+            .setContentText(if (recording) "正在录制" else "测试进行中")
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setContentIntent(openPi)
+            .addAction(Notification.Action.Builder(null, if (recording) "停止录制" else "开始录制", servicePi(ACTION_TOGGLE_RECORD, 11)).build())
+            .addAction(Notification.Action.Builder(null, "停止测试", servicePi(ACTION_STOP, 12)).build())
+            .build()
+    }
+
+    private fun updateNotification() {
+        if (!running) return
+        runCatching { getSystemService(NotificationManager::class.java)?.notify(NOTIF_ID, buildNotification()) }
+            .onFailure { L.e("通知", "更新通知失败", it) }
+    }
+
+    private fun notifyStateChanged() {
+        updateNotification()
+        OverlayService.syncControls()
+        sendBroadcast(Intent(ACTION_STATE_CHANGED).setPackage(packageName))
+    }
+
+    override fun onCreate() { super.onCreate(); alive = this }
+
     override fun onStartCommand(intent: Intent?, flags: Int, id: Int): Int {
+        val act = intent?.action
+        if (act == ACTION_TOGGLE_RECORD || act == ACTION_STOP) {
+            val from = intent.getStringExtra(EXTRA_FROM) ?: "未知"
+            if (act == ACTION_TOGGLE_RECORD) {
+                if (!running) { L.i("操作", "忽略切换录制（来源=${from}）：当前没有运行中的会话"); if (projection == null) stopSelf(); return START_NOT_STICKY }
+                val ov = OverlayService.instance
+                if (ov == null) L.i("录屏", "切换录制失败：无障碍服务未连接（来源=${from}）")
+                else {
+                    ov.toggleRecordNow()
+                    recording = ov.isRecording()
+                    L.i("操作", "切换录制（来源=${from}）-> ${if (recording) "开始录制" else "停止录制"}")
+                }
+                notifyStateChanged()
+                return START_STICKY
+            }
+            L.i("操作", "收到停止会话指令（来源=${from}）")
+            if (recording) {
+                OverlayService.instance?.stopRecordNow()
+                recording = false
+            }
+            running = false
+            OverlayService.syncControls()
+            sendBroadcast(Intent(ACTION_STATE_CHANGED).setPackage(packageName))
+            stopSelf()
+            return START_NOT_STICKY
+        }
         if (intent == null || projection != null) {
             L.i("采集", "忽略启动请求 intent=${intent != null} 已有会话=${projection != null}")
             return START_NOT_STICKY
         }
         getSystemService(NotificationManager::class.java)
-            .createNotificationChannel(NotificationChannel("c", "测试中", NotificationManager.IMPORTANCE_LOW))
-        startForeground(1, Notification.Builder(this, "c").setSmallIcon(android.R.drawable.ic_menu_view)
-            .setContentTitle("轻译验证版运行中").build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+            .createNotificationChannel(NotificationChannel(CHANNEL_ID, "测试中", NotificationManager.IMPORTANCE_LOW))
+        startForeground(NOTIF_ID, buildNotification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
         val data = intent.getParcelableExtra("data", Intent::class.java)
         if (data == null) { L.i("采集", "启动失败：缺少授权 data"); stopSelf(); return START_NOT_STICKY }
         val code = intent.getIntExtra("code", 0)
         val p = getSystemService(MediaProjectionManager::class.java).getMediaProjection(code, data)
         if (p == null) { L.i("采集", "启动失败：getMediaProjection 返回空 code=$code"); stopSelf(); return START_NOT_STICKY }
-        projection = p; instance = this; running = true
+        projection = p
         sessionId = ++sessionSeq
         startedAt = SystemClock.uptimeMillis()
+        L.startSession(sessionId)
         L.resetPeaks()
         val m = resources.displayMetrics
         val wm = getSystemService(android.view.WindowManager::class.java)
@@ -99,7 +175,10 @@ class CaptureService : Service() {
         val r = newReader(full.width(), full.height())
         display = p.createVirtualDisplay("qingyi", full.width(), full.height(), m.densityDpi,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, r.surface, null, io)
-        OverlayService.instance?.show { stopSelf() }
+        running = true
+        recording = false
+        OverlayService.instance?.show()
+        notifyStateChanged()
         watch(3)
         prevPingAt = startedAt
         mainHandler.post { mainPongAt = SystemClock.uptimeMillis() }
@@ -163,19 +242,12 @@ class CaptureService : Service() {
                 Frames.written(bmp!!)
                 if (OverlayService.instance?.sawItself(bmp!!, it.width) == true) {
                     val mark = OverlayService.instance?.markDesc() ?: ""
-                    val fw = it.width; val fh = it.height
-                    val debuggable = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
-                    if (debuggable) {
-                        // Emulator auto-test targets Qingyi's own debug page; anti-self-record would always fire.
-                        if (frames < 3) L.i("采集", "会话#$sessionId debug包录到自己($mark 画面=${fw}x${fh})，仅记录不停止")
-                    } else {
-                        mainHandler.post {
-                            OverlayService.instance?.hide()
-                            android.widget.Toast.makeText(this, "录到了自己：请重新开始并选“单个应用”", android.widget.Toast.LENGTH_LONG).show()
-                            L.i("采集", "会话#$sessionId 录到自己($mark 画面=${fw}x${fh})，停止"); stopSelf()
-                        }
-                        return@use
+                    mainHandler.post {
+                        OverlayService.instance?.hide()
+                        android.widget.Toast.makeText(this, "录到了自己：请重新开始并选“单个应用”", android.widget.Toast.LENGTH_LONG).show()
+                        L.i("采集", "会话#$sessionId 录到自己($mark 画面=${it.width}x${it.height})，停止"); stopSelf()
                     }
+                    return@use
                 }
                 analyzer.onFrame(bmp!!, it.width, it.timestamp)
             }
@@ -190,8 +262,13 @@ class CaptureService : Service() {
     }
 
     override fun onDestroy() {
-        running = false; if (instance === this) instance = null
         stopped = true
+        if (recording) { OverlayService.instance?.stopRecordNow() }
+        running = false
+        recording = false
+        alive = null
+        OverlayService.syncControls()
+        sendBroadcast(Intent(ACTION_STATE_CHANGED).setPackage(packageName))
         val dur = if (startedAt > 0) "%.1f".format(java.util.Locale.US, (SystemClock.uptimeMillis() - startedAt) / 1000f) else "0.0"
         val sid = sessionId
         val fCnt = frames; val rCnt = resizes; val aCnt = allocs; val nCnt = nullAcquires; val dCnt = bufferDrops

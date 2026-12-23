@@ -1,6 +1,13 @@
 package app.qingyi
 
+import android.Manifest
 import android.app.Activity
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.os.Build
+import android.view.View
 import android.content.Intent
 import android.media.projection.MediaProjectionManager
 import android.os.Bundle
@@ -8,6 +15,53 @@ import android.provider.Settings
 import android.widget.*
 
 class MainActivity : Activity() {
+    private lateinit var startStopBtn: Button
+    private lateinit var recordToggleBtn: Button
+
+    private val stateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) { refreshControlUi() }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        val filter = IntentFilter(CaptureService.ACTION_STATE_CHANGED)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(stateReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            registerReceiver(stateReceiver, filter)
+        }
+        refreshControlUi()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshControlUi()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        runCatching { unregisterReceiver(stateReceiver) }
+    }
+
+    private fun refreshControlUi() {
+        if (!::startStopBtn.isInitialized) return
+        val isRunning = CaptureService.running
+        val isRec = CaptureService.recording
+        startStopBtn.text = if (isRunning) "停止测试" else "开始测试"
+        recordToggleBtn.visibility = if (isRunning) View.VISIBLE else View.GONE
+        recordToggleBtn.text = if (isRec) "停止录制" else "开始录制"
+    }
+
+    private fun ensureNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            L.i("操作", "申请通知权限（通知栏控制按钮需要）")
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2001)
+        }
+    }
+
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(48, 200, 48, 48) }
@@ -36,18 +90,52 @@ class MainActivity : Activity() {
         val agree = CheckBox(this).apply { text = "同意把屏幕上识别出的文字发送给上述翻译服务"; isChecked = sp.getBoolean("agree", false); box.addView(this) }
         box.addView(CheckBox(this).apply { text = "日志包含原文和译文（排查翻译质量用）"; isChecked = sp.getBoolean("logText", false)
             setOnCheckedChangeListener { _, on -> sp.edit().putBoolean("logText", on).apply(); L.i("设置", "日志包含原文=$on") } })
-        box.addView(Button(this).apply { text = "导出日志到下载目录"
+        box.addView(Button(this).apply { text = "导出本次日志"
             setOnClickListener {
                 val btn = this
                 btn.isEnabled = false
-                // 导出含 logcat 抓取与刷盘等待，放到后台线程，避免卡住界面
+                L.i("操作", "点击导出本次日志")
                 Thread {
-                    val msg = runCatching { "已导出 " + L.export() }.getOrElse { L.e("导出失败", it); "导出失败：${it.message}" }
+                    val msg = runCatching { "已导出 " + L.export() }
+                        .getOrElse { L.e("导出失败", it); "导出失败：${it.message}" }
                     runOnUiThread {
                         btn.isEnabled = true
                         if (!isFinishing && !isDestroyed) Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
                     }
                 }.start()
+            } })
+        box.addView(Button(this).apply { text = "导出日志（分次选择）"
+            setOnClickListener {
+                val btn = this
+                val entries = L.listLogs()
+                if (entries.isEmpty()) {
+                    Toast.makeText(this@MainActivity, "暂无可导出的运行日志", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                val titles = entries.map { it.title }.toTypedArray()
+                android.app.AlertDialog.Builder(this@MainActivity)
+                    .setTitle("选择要导出的运行记录（共 ${entries.size} 次）")
+                    .setItems(titles) { _, which ->
+                        val picked = entries[which]
+                        btn.isEnabled = false
+                        // 导出含 logcat 抓取与刷盘等待，放到后台线程，避免卡住界面
+                        Thread {
+                            val msg = runCatching { "已导出 " + L.exportFile(picked.file) }
+                                .getOrElse { L.e("导出失败", it); "导出失败：${it.message}" }
+                            runOnUiThread {
+                                btn.isEnabled = true
+                                if (!isFinishing && !isDestroyed) {
+                                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        }.start()
+                    }
+                    .setNeutralButton("清空历史") { _, _ ->
+                        val n = L.clearOldLogs()
+                        Toast.makeText(this@MainActivity, "已清理 $n 条历史日志", Toast.LENGTH_SHORT).show()
+                    }
+                    .setNegativeButton("取消", null)
+                    .show()
             } })
         box.addView(Button(this).apply { text = "保存设置"
             setOnClickListener {
@@ -80,20 +168,32 @@ class MainActivity : Activity() {
             }) })
         box.addView(Button(this).apply { text = "无障碍设置"
             setOnClickListener { L.i("操作", "打开系统无障碍设置"); startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) } })
-        box.addView(Button(this).apply { text = "开始测试"
+        startStopBtn = Button(this).apply { text = "开始测试"
             setOnClickListener {
-                if (!sp.getBoolean("agree", false) && sp.getString("engine", "edge") != "mlkit") {
+                if (CaptureService.running) {
+                    L.i("操作", "主页点击停止测试")
+                    CaptureService.sendAction(this@MainActivity, CaptureService.ACTION_STOP, "主页")
+                } else if (!sp.getBoolean("agree", false) && sp.getString("engine", "edge") != "mlkit") {
                     L.i("操作", "拦截开始测试：未勾选同意（引擎=${sp.getString("engine", "edge")}）")
                     Toast.makeText(context, "请先勾选同意并保存", Toast.LENGTH_SHORT).show()
                 } else if (OverlayService.instance == null) {
                     L.i("操作", "拦截开始测试：无障碍服务未连接")
                     Toast.makeText(context, "请先开启无障碍服务", Toast.LENGTH_SHORT).show()
                 } else {
+                    ensureNotificationPermission()
                     L.i("操作", "请求屏幕共享授权；${L.configSummary()}")
                     startActivityForResult(getSystemService(MediaProjectionManager::class.java).createScreenCaptureIntent(), 1)
                 }
-            } })
+            } }
+        box.addView(startStopBtn)
+        recordToggleBtn = Button(this).apply {
+            text = "开始录制"
+            visibility = View.GONE
+            setOnClickListener { CaptureService.sendAction(this@MainActivity, CaptureService.ACTION_TOGGLE_RECORD, "主页") }
+        }
+        box.addView(recordToggleBtn)
         setContentView(ScrollView(this).apply { addView(box) })
+        refreshControlUi()
     }
     override fun onActivityResult(req: Int, res: Int, data: Intent?) {
         if (res == RESULT_OK && data != null)

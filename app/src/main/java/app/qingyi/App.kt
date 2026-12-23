@@ -57,6 +57,16 @@ object L {
     private val fmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
     private var writer: BufferedWriter? = null
     private var bytes = 0L
+    private val fileFmt = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss", Locale.US)
+    private const val MAX_FILE_BYTES = 4_000_000L
+    private const val MAX_KEEP_FILES = 20
+    private var logDir: File? = null
+    @Volatile private var currentFile: File? = null
+    private var baseName = ""
+    private var part = 1
+    private var deviceHeader = ""
+
+    data class LogEntry(val file: File, val title: String, val isCurrent: Boolean)
     private var dirty = false
     @Volatile private var lastUrgentAt = 0L
     private var draws = 0; private var slowDraws = 0; private var sum = 0f; private var max = 0f
@@ -72,7 +82,11 @@ object L {
         val pi = c.packageManager.getPackageInfo(c.packageName, 0)
         val dm = c.resources.displayMetrics
         val fs = "%.2f".format(Locale.US, c.resources.configuration.fontScale)
-        i("启动", "版本 ${pi.versionName}(${pi.longVersionCode}) ${Build.MANUFACTURER}/${Build.BRAND}/${Build.MODEL} Android ${Build.VERSION.RELEASE}(SDK ${Build.VERSION.SDK_INT}) ${Build.DISPLAY} 屏幕=${dm.widthPixels}x${dm.heightPixels}@${dm.densityDpi}dpi 系统字号=$fs")
+        deviceHeader = "版本 ${pi.versionName}(${pi.longVersionCode}) ${Build.MANUFACTURER}/${Build.BRAND}/${Build.MODEL} Android ${Build.VERSION.RELEASE}(SDK ${Build.VERSION.SDK_INT}) ${Build.DISPLAY} 屏幕=${dm.widthPixels}x${dm.heightPixels}@${dm.densityDpi}dpi 系统字号=$fs"
+        logDir = File(app.filesDir, "logs").apply { mkdirs() }
+        // 启动后、开始测试前的日志单独写入 boot 文件；排队执行，保证早于后面的“启动”日志
+        io.execute { switchFile("boot") }
+        i("启动", deviceHeader)
         logLastExit(c)
         i("配置", configSummary())
         // 普通日志批量落盘：每秒把缓冲刷到磁盘一次，空闲时也不丢最后几行
@@ -143,25 +157,53 @@ object L {
         io.execute { write("性能", drawStats + extra + "；" + runCatching { health() }.getOrDefault("状态未知")) }
     }
 
+    /** 每次开启翻译会话时切到新文件，首行补记设备信息和当前配置，单文件即可自包含上下文。 */
+    fun startSession(sessionId: Int) {
+        io.execute {
+            switchFile("s$sessionId")
+            write("会话头", "$deviceHeader；${configSummary()}")
+        }
+    }
+
+    @Synchronized private fun switchFile(tag: String) {
+        runCatching { writer?.flush(); writer?.close() }
+        writer = null
+        val dir = logDir ?: File(app.filesDir, "logs").also { it.mkdirs(); logDir = it }
+        baseName = "qingyi-${LocalDateTime.now().format(fileFmt)}-$tag"
+        part = 1
+        val f = File(dir, "$baseName.log")
+        currentFile = f
+        bytes = 0L
+        dirty = false
+        writer = FileOutputStream(f, true).bufferedWriter()
+        pruneLogs(dir, f)
+    }
+
+    /** 目录最多保留最近 MAX_KEEP_FILES 个日志文件，超出的删除最老的（不删当前文件）。 */
+    private fun pruneLogs(dir: File, keep: File) {
+        val all = dir.listFiles { f -> f.isFile && f.name.endsWith(".log") }
+            ?.sortedByDescending { it.lastModified() } ?: return
+        all.drop(MAX_KEEP_FILES).forEach { if (it != keep) it.delete() }
+    }
+
     @Synchronized fun write(tag: String, msg: String) {
         runCatching {
-            val f = File(app.filesDir, "run.log")
-            if (writer == null) {
-                bytes = if (f.exists()) f.length() else 0L
-                writer = FileOutputStream(f, true).bufferedWriter()
-            }
-            if (bytes > 2_000_000L) {
-                runCatching { writer?.close() }
+            if (writer == null || currentFile == null) switchFile("run")
+            if (bytes > MAX_FILE_BYTES) {
+                // 单文件超过 4MB 自动续卷 -p2、-p3…，防止极端长测截断
+                runCatching { writer?.flush(); writer?.close() }
                 writer = null
-                val old = File(app.filesDir, "old.log")
-                if (old.exists()) old.delete()
-                f.renameTo(old)
+                val dir = logDir ?: File(app.filesDir, "logs").also { it.mkdirs(); logDir = it }
+                part++
+                val next = File(dir, "$baseName-p$part.log")
+                currentFile = next
                 bytes = 0L
-                writer = FileOutputStream(File(app.filesDir, "run.log"), true).bufferedWriter()
+                writer = FileOutputStream(next, true).bufferedWriter()
+                pruneLogs(dir, next)
             }
             val line = "${LocalDateTime.now().format(fmt)} [$tag] $msg\n"
             writer!!.write(line)
-            // 按 UTF-8 实际字节数统计，中文每字 3 字节，保证 2MB 轮转上限准确
+            // 按 UTF-8 实际字节数统计，中文每字 3 字节，保证 4MB 续卷上限准确
             bytes += line.toByteArray(Charsets.UTF_8).size
             dirty = true
             // 普通日志交给每秒定时刷盘；崩溃前后 3 秒内的日志立即刷盘，避免丢失
@@ -221,18 +263,74 @@ object L {
         return "内存 Java ${heap}/${maxHeap}MB Native ${nativeMb}MB PSS ${pssMb}MB(显存 ${gfxMb}MB)，$batStr，热状态 $thermal${if (pm.isPowerSaveMode) "(省电)" else ""}"
     }
 
+    /** 列出 logs/ 下的各次日志，最新在前，供主页分次选择导出。 */
+    fun listLogs(): List<LogEntry> {
+        val dir = logDir ?: File(app.filesDir, "logs")
+        val cur = currentFile
+        val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".log") && (f == cur || f.length() > 0) }
+            ?.sortedByDescending { it.lastModified() } ?: emptyList()
+        return files.map { f ->
+            val isCur = f == cur
+            val sizeBytes = if (isCur) maxOf(f.length(), bytes) else f.length()
+            val kb = (sizeBytes + 1023) / 1024
+            LogEntry(f, "${formatTitle(f.name)} (${kb}KB)${if (isCur) " [当前]" else ""}", isCur)
+        }
+    }
+
+    private fun formatTitle(name: String): String {
+        val m = Regex("""qingyi-\d{4}(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})-([^.]+)\.log""").matchEntire(name)
+            ?: return name
+        val (mo, d, h, mi, s, rawTag) = m.destructured
+        val pm = Regex("""^(.+)-p(\d+)$""").matchEntire(rawTag)
+        val tag = pm?.groupValues?.get(1) ?: rawTag
+        val cont = pm?.let { " (续${it.groupValues[2]})" } ?: ""
+        val kind = when {
+            tag == "boot" -> "启动记录"
+            tag.startsWith("s") -> "会话#${tag.removePrefix("s")}"
+            else -> tag
+        }
+        return "$mo-$d $h:$mi:$s · $kind$cont"
+    }
+
+    /** 删除除当前文件外的全部历史日志，并清理旧版遗留的 old.log / run.log。 */
+    @Synchronized fun clearOldLogs(): Int {
+        val dir = logDir ?: File(app.filesDir, "logs")
+        val cur = currentFile
+        var removed = 0
+        dir.listFiles { f -> f.isFile && f.name.endsWith(".log") && f != cur }?.forEach {
+            if (it.delete()) removed++
+        }
+        for (legacy in listOf("old.log", "run.log")) {
+            File(app.filesDir, legacy).let { if (it.exists() && it.delete()) removed++ }
+        }
+        return removed
+    }
+
+    /** 默认导出当前（最近一次）日志，兼容自动化脚本无参调用。 */
     fun export(): String {
-        i("导出", "用户导出日志；${configSummary()}")
-        val sys = logcatTail()
-        flush(800)
-        val name = "qingyi-log-${System.currentTimeMillis()}.txt"
-        val v = ContentValues().apply { put(MediaStore.Downloads.DISPLAY_NAME, name); put(MediaStore.Downloads.MIME_TYPE, "text/plain") }
+        val target = currentFile ?: listLogs().firstOrNull()?.file ?: error("暂无可导出的日志")
+        return exportFile(target)
+    }
+
+    /** 导出指定单次运行日志；仅当前活跃场次附加 logcat 尾部，历史场次只导纯日志。 */
+    fun exportFile(target: File): String {
+        val isCur = target == currentFile
+        if (isCur) {
+            i("导出", "用户导出日志 ${target.name}；${configSummary()}")
+            flush(800)
+        }
+        val sys = if (isCur) logcatTail() else ByteArray(0)
+        val outName = target.name.removeSuffix(".log") + ".txt"
+        val v = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, outName)
+            put(MediaStore.Downloads.MIME_TYPE, "text/plain")
+        }
         val uri = app.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v)!!
         app.contentResolver.openOutputStream(uri)!!.use { out ->
-            for (n in listOf("old.log", "run.log")) File(app.filesDir, n).let { if (it.exists()) out.write(it.readBytes()) }
-            out.write(sys)
+            if (target.exists()) target.inputStream().use { it.copyTo(out) }
+            if (sys.isNotEmpty()) out.write(sys)
         }
-        return name
+        return outName
     }
 
     /** 抓取本进程最近约 500 行系统日志（ML Kit 内部、MediaProjection、SurfaceFlinger、Binder 等告警只在这里）。最多等待约 1.5 秒，失败时写入说明。 */
