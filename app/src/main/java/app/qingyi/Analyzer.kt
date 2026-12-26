@@ -1276,7 +1276,7 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                             windowEpoch = captureWindowEpoch,
                             sessionId = captureSessionId,
                             sourceLang = "en",
-                            hasTranslation = { translator.cache.containsKey(it) }
+                            hasTranslation = { translator.cache.containsKey(it) && !translator.isPartial(it) }
                         )?.normKey ?: normKey
                     }
                     val heights = g.map { it.box.height() }.sorted()
@@ -1656,7 +1656,7 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                 }
                 // 仅将原始精确已译块写入会话内 fuzzy 索引（绝不写入 fuzzy 别名，杜绝 A≈B, B≈C 链式传递）
                 for (it in items) {
-                    if (!it.isFuzzyAlias && translator.cache.containsKey(it.key)) {
+                    if (!it.isFuzzyAlias && translator.cache.containsKey(it.key) && !translator.isPartial(it.key)) {
                         sessionFuzzy.putOriginal(
                             SessionFuzzyIndex.Entry(
                                 blockId = it.blockId,

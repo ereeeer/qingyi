@@ -382,7 +382,14 @@ class Translator(c: Context, private val done: () -> Unit) {
             }
             return deduped
         }
-        cache[normKey]?.let { raw ->
+        val memoryHit = synchronized(this) {
+            // A partial contains untranslated source (e.g. "5K users"). Only the
+            // successful sentences have passed validation. Keep it display-only
+            // until send() validates the complete parent, without memoizing it.
+            if (isPartial(normKey)) return cache[normKey]
+            cache[normKey]
+        }
+        memoryHit?.let { raw ->
             val v = validate(raw, false) ?: return null
             synchronized(this) { cacheHits++ }
             return v
@@ -781,10 +788,14 @@ class Translator(c: Context, private val done: () -> Unit) {
                         synchronized(this) { tries.remove(e.first); giveUp.clearKey(e.first); sentKeysOf[bi].forEach { giveUp.clearKey(it) }; failKinds.remove(e.first) }
                     } else {
                         // Partial: temporary display only. Parent NOT persisted, failed sentences retry alone.
-                        cache[e.first] = assembled
-                        partialKeys.add(e.first)
-                        validated.remove(e.first)
-                        synchronized(this) { failKinds[e.first] = failed.first().kind!! }
+                        synchronized(this) {
+                            if (closed || gen != singleFlight.currentGeneration() ||
+                                contextSig != lastContextSig || sensitiveSnap != currentSensitive) return@forEachIndexed
+                            partialKeys.add(e.first)
+                            validated.remove(e.first)
+                            cache[e.first] = assembled
+                            failKinds[e.first] = failed.first().kind!!
+                        }
                         L.i("翻译", "#$id 部分成功 ${sents.size - failed.size}/${sents.size} 句，父段临时上屏不落盘，问题句单独重试")
                     }
                     chain[e.first]?.let { chain[e.first] = it.copy(backAt = backAt); scans.add("#" + it.scanId) }
