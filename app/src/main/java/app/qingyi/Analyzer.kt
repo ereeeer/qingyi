@@ -38,8 +38,9 @@ internal object MaskGeometry {
             .sortedWith(compareBy({ it.top }, { it.left }))
         if (inside.isEmpty()) return listOf(box)
         return inside.mapIndexed { i, l ->
-            val top = if (i == 0) box.top else maxOf(box.top, (inside[i - 1].bottom + l.top) / 2)
-            val bottom = if (i == inside.lastIndex) box.bottom else minOf(box.bottom, (l.bottom + inside[i + 1].top) / 2)
+            // Bridge gaps, but never trim a wider line where OCR rectangles overlap.
+            val top = if (i == 0) box.top else minOf(l.top, (inside[i - 1].bottom + l.top) / 2)
+            val bottom = if (i == inside.lastIndex) box.bottom else maxOf(l.bottom, (l.bottom + inside[i + 1].top) / 2)
             LineBox(
                 maxOf(box.left, l.left - 2), top.coerceAtLeast(box.top),
                 minOf(box.right, l.right + 2), bottom.coerceAtMost(box.bottom)

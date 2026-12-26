@@ -76,9 +76,26 @@ class Rework4BehaviorTest {
         assertEquals(4, q.pollBatch(4, 0L).size)
         // timeout cleanup: pending job removed, never dispatched later
         val q2 = GlobalSentenceQueue<Job>({ it.k }, { it.len }, { it.gen })
-        q2.offer(Job("stale", 10, 1), 0L)
-        assertNotNull(q2.cancelKey("stale"))
+        val stale = q2.offer(Job("stale", 10, 1), 0L).item
+        assertNotNull(q2.cancelPending(stale))
         assertEquals(0, q2.pollBatch(4, 0L).size)
+    }
+
+    @Test fun timeoutCannotCancelAnotherGeneration() {
+        val q = GlobalSentenceQueue<Job>({ it.k }, { it.len }, { it.gen })
+        val old = q.offer(Job("same", 10, 1), 0L).item
+        q.pollBatch(4, 0L)
+        val fresh = q.offer(Job("same", 10, 2), 1L).item
+        assertNull(q.cancelPending(old))
+        assertSame(fresh, q.pollBatch(4, 2L).single().item)
+    }
+
+    @Test fun overlappingLinesKeepBothOuterEdges() {
+        val box = LineBox(0, 0, 120, 70)
+        val lines = listOf(LineBox(0, 0, 90, 40), LineBox(30, 30, 120, 70))
+        val masks = MaskGeometry.lineMaskRects(box, lines)
+        assertEquals(LineBox(0, 0, 92, 40), masks.first())
+        assertEquals(LineBox(28, 30, 120, 70), masks.last())
     }
 
     @Test fun dispatchGuardAgreeDeadVisible() {

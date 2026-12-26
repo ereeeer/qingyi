@@ -10,6 +10,22 @@ class NumberSafety104Test {
     private fun bad(src: String, zh: String) =
         assertFalse("$src => $zh 应拒绝", NumberSafety.checkTranslationConsistency(src, zh).ok)
 
+    @Test fun fullWidthPercentKeepsUnitAndSign() {
+        ok("50% off", "50％折扣")
+        ok("-5％ growth", "负5%增长")
+        bad("50% off", "51％折扣")
+        bad("50％ off", "50折扣")
+        bad("-5% growth", "5％增长")
+    }
+
+    @Test(timeout = 2000) fun repeatedNumbersAndAmbiguousRounding() {
+        val repeated = "100 ".repeat(14)
+        bad(repeated + "200", repeated + "300")
+        ok(repeated + "200", repeated + "200")
+        // Only the first value can use 33.1%, so it must relinquish 33%.
+        ok("33.1% and 33.2%", "33%和33.1%")
+    }
+
     @Test fun singleLetterContext() {
         ok("8859 B", "8859 B")
         ok("AS2 B grade", "AS2 B 级")

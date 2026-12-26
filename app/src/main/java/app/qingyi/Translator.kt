@@ -116,7 +116,12 @@ internal class GlobalSentenceQueue<T>(
     @Synchronized fun inFlightCount(): Int = inFlight
     /** Release in-flight slots after dispatch completes (global cap across dispatchers). */
     @Synchronized fun completeBatch(n: Int) { inFlight = maxOf(0, inFlight - n) }
-    @Synchronized fun cancelKey(key: String): Entry<T>? = pending.remove(key)
+    @Synchronized fun cancelPending(item: T): Entry<T>? {
+        val key = keyOf(item)
+        // An older in-flight request may time out after this key was queued again.
+        if (pending[key]?.item !== item) return null
+        return pending.remove(key)
+    }
     @Synchronized fun offer(item: T, nowMs: Long): Entry<T> {
         val k = keyOf(item)
         val old = pending[k]
@@ -686,7 +691,7 @@ class Translator(c: Context, private val done: () -> Unit) {
                     .getOrElse {
                         // Timeout: remove still-pending job and cancel future so the
                         // (possibly scrolled-off) original is never dispatched later.
-                        sentenceQueue.cancelKey(job.sk)
+                        sentenceQueue.cancelPending(job)
                         job.future.complete(JobResult(null, "wait_timeout", false))
                         JobResult(null, "wait_timeout", false)
                     }
