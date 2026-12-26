@@ -765,8 +765,9 @@ class Translator(c: Context, private val done: () -> Unit) {
                         synchronized(this) { failKinds[e.first] = failed.firstOrNull()?.kind ?: FailKind.MISSING }
                         return@forEachIndexed
                     }
-                    var assembled = DuplicateSentenceGuard.dedupConsecutive(SentenceScheduler.assemble(parts))
+                    var assembled = SentenceScheduler.assemble(parts)
                     if (failed.isEmpty()) {
+                        assembled = DuplicateSentenceGuard.dedupConsecutive(assembled)
                         val wholeCheck = NumberSafety.checkTranslationConsistency(e.second, assembled)
                         if (!wholeCheck.ok) {
                             // Cross-sentence currency etc: do not weld; drop sentence cache so retry is real.
