@@ -139,7 +139,10 @@ internal object RetainPolicy {
         if (old.windowEpoch != windowEpoch) return exit("window")
         if (old.layerId != layerId) return exit("layer")
         if (old.focusId != focusId) return exit("focus")
-        val overlapping = candidates.filter { Rect.intersects(it.box, old.box) }
+        val overlapping = candidates.filter {
+            it.box.left < old.box.right && old.box.left < it.box.right &&
+                it.box.top < old.box.bottom && old.box.top < it.box.bottom
+        }
         if (overlapping.isEmpty()) return exit("gone")
         if (overlapping.any { !clickabilityAllows(it.clickability) }) {
             return exit(if (overlapping.any { it.clickability == InheritancePolicy.Clickability.CLICKABLE }) "new_clickable" else "new_unknown_clickable")
@@ -327,11 +330,17 @@ class Label(
     private val lineBoxes: List<LineBox> = emptyList()
 ) {
     val hasText get() = zh != null
+    // Predicted labels fade the text layer only. Even a sampled paper color with alpha
+    // must completely cover the original glyphs.
+    internal val maskColor: Int = look.paper or (0xFF shl 24)
     private val maskPaint = Paint().apply {
-        color = look.paper or (0xFF shl 24)
+        color = maskColor
         style = Paint.Style.FILL
-        alpha = 255 // 104：遮罩恒不透明，只淡文字，防预测态重影露原文
+        alpha = 255 // The original must remain covered even when the predicted text fades.
     }
+
+    internal fun maskRects(): List<LineBox> =
+        MaskGeometry.lineMaskRects(LineBox(box.left, box.top, box.right, box.bottom), lineBoxes)
 
     private fun ensurePrepared(): PreparedLayout? {
         val text = zh ?: return null
@@ -347,7 +356,7 @@ class Label(
         // Per-line mask: cover each original line (top lines included), not the full paragraph box.
         c.save()
         c.clipRect(box.left, box.top, box.right, box.bottom)
-        for (r in MaskGeometry.lineMaskRects(LineBox(box.left, box.top, box.right, box.bottom), lineBoxes)) {
+        for (r in maskRects()) {
             c.drawRect(r.left.toFloat(), r.top.toFloat(), r.right.toFloat(), r.bottom.toFloat(), maskPaint)
         }
         c.restore()
