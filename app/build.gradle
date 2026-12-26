@@ -1,19 +1,58 @@
 plugins { id 'com.android.application'; id 'org.jetbrains.kotlin.android' }
-def sp = new Properties(); def spFile = rootProject.file('signing/signing.properties'); if (spFile.exists()) spFile.withInputStream { sp.load(it) }
+def sp = new Properties()
+def spFile = file('/workspace/qingyi-015-work/signing/signing.properties')
+if (spFile.exists()) { spFile.withInputStream { sp.load(it) } }
+
+def sentryDsnValue = ''
+def secretDsnFile = file('/home/box/agent-data/secrets/qingyi-sentry-dsn.txt')
+if (secretDsnFile.exists()) {
+  sentryDsnValue = secretDsnFile.getText('UTF-8').trim()
+} else if (System.getenv('QINGYI_SENTRY_DSN')) {
+  sentryDsnValue = System.getenv('QINGYI_SENTRY_DSN').trim()
+} else {
+  def lpFile = rootProject.file('local.properties')
+  if (lpFile.exists()) {
+    def lp = new Properties()
+    lpFile.withInputStream { lp.load(it) }
+    sentryDsnValue = (lp.getProperty('sentry.dsn') ?: '').trim()
+  }
+}
+def escapedSentryDsn = sentryDsnValue.replace('\\', '\\\\').replace('"', '\\"')
+
 android {
   namespace 'app.qingyi'
   compileSdk 35
+  buildFeatures { buildConfig true }
   defaultConfig {
     applicationId 'app.qingyi'; minSdk 34; targetSdk 35
-    versionCode(100 + ((System.getenv('GITHUB_RUN_NUMBER') ?: '1') as int))
+    versionCode(100 + ((System.getenv('GITHUB_RUN_NUMBER') ?: '3') as int))
     versionName "0.14.${versionCode}"
+    ndk { abiFilters 'arm64-v8a' }
+    buildConfigField 'String', 'SENTRY_DSN', "\"${escapedSentryDsn}\""
   }
-  signingConfigs { if (spFile.exists()) { fixed {
-    storeFile rootProject.file('signing/qingyi.p12'); storeType 'pkcs12'
-    storePassword sp.storePassword; keyAlias 'qingyi'; keyPassword sp.storePassword } } }
-  buildTypes { debug { if (spFile.exists()) signingConfig signingConfigs.fixed } }
+  signingConfigs {
+    fixed {
+      storeFile file('/workspace/qingyi-015-work/signing/qingyi.p12')
+      storeType 'pkcs12'
+      storePassword sp.storePassword
+      keyAlias 'qingyi'
+      keyPassword sp.storePassword
+    }
+  }
+  buildTypes {
+    debug { signingConfig signingConfigs.fixed }
+    release {
+      signingConfig signingConfigs.fixed
+      minifyEnabled false
+    }
+  }
   compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
   kotlinOptions { jvmTarget = '17' }
+  testOptions { unitTests.returnDefaultValues = true }
 }
-dependencies { implementation 'com.google.mlkit:text-recognition:16.0.1'
-  implementation 'com.google.mlkit:translate:17.0.3' }
+dependencies {
+  implementation 'com.google.mlkit:text-recognition:16.0.1'
+  implementation 'com.google.mlkit:translate:17.0.3'
+  implementation 'io.sentry:sentry-android:8.69.1'
+  testImplementation 'junit:junit:4.13.2'
+}

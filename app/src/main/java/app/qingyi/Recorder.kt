@@ -41,11 +41,17 @@ class Recorder(private val c: Context, srcW: Int, srcH: Int, private val startSe
             surface = media.surface
             media.start()
             L.i("录屏", "开始 $name 尺寸=${w}x$h(源=${srcW}x$srcH) 起始帧#$startSeq")
-        } catch (e: Exception) { media.release(); file.close(); c.contentResolver.delete(uri, null, null); throw e }
+        } catch (e: Exception) {
+            if (::surface.isInitialized) runCatching { surface.release() }
+            runCatching { media.release() }
+            runCatching { file.close() }
+            c.contentResolver.delete(uri, null, null)
+            throw e
+        }
     }
 
     fun add(f: Frame) {
-        if (broken) return
+        if (broken || f.bitmap.isRecycled) return
         if (System.nanoTime() - last < 32_000_000) { skippedThrottle++; return }
         last = System.nanoTime()
         lastSeq = f.seq
@@ -55,7 +61,9 @@ class Recorder(private val c: Context, srcW: Int, srcH: Int, private val startSe
                 canvas.scale(w.toFloat() / f.width, h.toFloat() / f.bitmap.height)
                 val r = Rect(0, 0, f.width, f.bitmap.height)
                 canvas.drawBitmap(f.bitmap, r, r, null)
-                f.labels.forEach { it.draw(canvas) }
+                // 两遍绘制：先铺全屏遮罩再画中文，避免邻块遮罩裁切译文
+                for (l in f.labels) l.drawMask(canvas)
+                for (l in f.labels) l.drawText(canvas)
             } finally { surface.unlockCanvasAndPost(canvas) }
             written++
             if (f.labels.any { it.hasText }) labelFrames++
@@ -65,7 +73,9 @@ class Recorder(private val c: Context, srcW: Int, srcH: Int, private val startSe
     fun stop(endSeq: Int = lastSeq): String {
         val res = runCatching { media.stop() }
         val ok = res.isSuccess
-        media.release(); file.close()
+        if (::surface.isInitialized) runCatching { surface.release() }
+        runCatching { media.release() }
+        runCatching { file.close() }
         val sec = (android.os.SystemClock.uptimeMillis() - startedAt) / 1000f
         val fps = if (sec > 0.05f) written / sec else 0f
         if (!ok) c.contentResolver.delete(uri, null, null)

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <exclude domain="database" path="translation_cache.db" />
+    <exclude domain="database" path="translation_cache.db-wal" />
+    <exclude domain="database" path="translation_cache.db-shm" />
+    <exclude domain="sharedpref" path="cache_salt.xml" />
+</full-backup-content>

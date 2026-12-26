@@ -13,53 +13,544 @@ import java.util.Locale
 
 private val clipped = java.util.Collections.synchronizedSet(HashSet<Int>())
 private val overflowCount = java.util.concurrent.atomic.AtomicInteger()
+internal data class LayoutKey(
+    val key: String,
+    val text: String,
+    val boxW: Int,
+    val boxH: Int,
+    val size10: Int,
+    val bold: Boolean,
+    val ink: Int,
+    val availW: Int
+)
+
+class PreparedLayout(val layout: StaticLayout, val width: Int)
+
+data class LineBox(val left: Int, val top: Int, val right: Int, val bottom: Int) {
+    val width: Int get() = (right - left).coerceAtLeast(0)
+    val height: Int get() = (bottom - top).coerceAtLeast(0)
+}
+
+internal object MaskGeometry {
+    /** Per-line mask rects (not full paragraph box): each original line covered, gaps bridged at midpoints. */
+    fun lineMaskRects(box: LineBox, lines: List<LineBox>): List<LineBox> {
+        val inside = lines.filter { it.right > it.left && it.bottom > it.top }
+            .sortedWith(compareBy({ it.top }, { it.left }))
+        if (inside.isEmpty()) return listOf(box)
+        return inside.mapIndexed { i, l ->
+            val top = if (i == 0) box.top else maxOf(box.top, (inside[i - 1].bottom + l.top) / 2)
+            val bottom = if (i == inside.lastIndex) box.bottom else minOf(box.bottom, (l.bottom + inside[i + 1].top) / 2)
+            LineBox(
+                maxOf(box.left, l.left - 2), top.coerceAtLeast(box.top),
+                minOf(box.right, l.right + 2), bottom.coerceAtMost(box.bottom)
+            )
+        }.filter { it.right > it.left && it.bottom > it.top }
+    }
+    fun maxLines(boxH: Int, lineH: Int): Int = if (lineH <= 0) 1 else maxOf(1, boxH / lineH)
+    /** Middle-ellipsize keeping the tail (numbers/units at sentence end must survive). */
+    fun ellipsizePreservingTail(text: String, keepHead: Int, keepTail: Int = 20): String {
+        if (text.length <= keepHead + keepTail + 1) return text
+        return text.take(keepHead.coerceAtLeast(0)) + "…" + text.takeLast(keepTail)
+    }
+    fun tailHasNumber(text: String): Boolean = text.takeLast(24).any { it.isDigit() }
+    /** Shrink first (to 60%): ellipsized layout fits height yet truncates, so it must also shrink. */
+    fun needsShrink(layoutHeight: Int, boxH: Int, ellipsized: Boolean, textSize: Float, minSize: Float): Boolean =
+        (layoutHeight > boxH + 6 || ellipsized) && textSize > minSize
+    // Longest first so 不能/没有 win over the single-char 不/没 inside them.
+    private val negations = listOf(
+        "禁止", "不能", "没有", "不会", "不是", "不得", "不应", "不该", "不许", "不要",
+        "无法", "未曾", "不必", "无须", "不", "没", "无", "未", "非", "别", "勿", "否"
+    )
+    private val midNumberRe = Regex("""\d+(?:\.\d+)?(?:万|亿)?%?""")
+    /** Negation phrases and numbers inside the omitted middle, in order, non-overlapping. */
+    internal fun preservedMiddleTokens(omitted: String): List<String> {
+        val out = ArrayList<String>()
+        var i = 0
+        while (i < omitted.length) {
+            val neg = negations.firstOrNull { omitted.startsWith(it, i) }
+            if (neg != null) { out.add(neg); i += neg.length; continue }
+            val num = midNumberRe.matchAt(omitted, i)
+            if (num != null && omitted[i].isDigit()) { out.add(num.value); i += num.value.length; continue }
+            i++
+        }
+        return out
+    }
+    /** Middle-ellipsize for any tail (numeric or not) within a hard length budget:
+     *  result length <= keepHead + keepTail + 1. Negations/numbers in the omitted middle
+     *  are kept inline (…不能、1500…tail) and eat into head/tail instead of expanding the
+     *  result back toward the original — the old tail-start pull-back made long texts with
+     *  an early 不 nearly full-length, so layout END-truncated the tail anyway. */
+    fun ellipsizeMiddle(text: String, keepHead: Int, keepTail: Int = 20): String {
+        val budget = keepHead.coerceAtLeast(0) + keepTail.coerceAtLeast(0) + 1
+        if (text.length <= budget) return text
+        var head = keepHead.coerceIn(0, text.length)
+        var tail = keepTail.coerceIn(0, text.length - head)
+        val omitted = text.substring(head, text.length - tail)
+        val tokens = preservedMiddleTokens(omitted).toMutableList()
+        fun total(): Int = head + 1 + tail +
+            if (tokens.isEmpty()) 0 else tokens.sumOf { it.length } + (tokens.size - 1) + 1
+        while (total() > budget && head > 2) head--
+        while (total() > budget && tail > 6) tail--
+        // Still over: drop surplus negations first (one marker keeps the polarity),
+        // then trailing tokens; head/tail minimums and the first negation survive.
+        while (total() > budget && tokens.size > 1) {
+            val negIdxs = tokens.indices.filter { tokens[it] in negations }
+            tokens.removeAt(if (negIdxs.size > 1) negIdxs.last() else tokens.lastIndex)
+        }
+        val mid = if (tokens.isEmpty()) "" else tokens.joinToString("、") + "…"
+        return text.take(head) + "…" + mid + text.takeLast(tail)
+    }
+    /** Below-60% floor used only when middle-ellipsized text still overflows:
+     *  shrink smaller rather than let layout END-truncate the tail. */
+    fun overflowMinSize(size: Float): Float = size * 0.4f
+}
+
+internal object RetainPolicy {
+    /** Only confirmed non-clickable blocks may be retained; UNKNOWN is excluded like CLICKABLE. */
+    fun clickabilityAllows(c: InheritancePolicy.Clickability): Boolean =
+        c == InheritancePolicy.Clickability.CONFIRMED_NON_CLICKABLE
+    fun expired(sinceMs: Long, nowMs: Long, capMs: Long = 1500L): Boolean = nowMs - sinceMs > capMs
+    enum class TimerAction { STOP, RETRY_BUSY, FORCE_EXIT, SCAN }
+    /** 1500ms hard cap is unconditional: even while a scan is busy, retention exits. */
+    fun timerAction(closed: Boolean, retained: Boolean, busy: Boolean, sinceMs: Long, nowMs: Long): TimerAction = when {
+        closed || !retained -> TimerAction.STOP
+        expired(sinceMs, nowMs) -> TimerAction.FORCE_EXIT
+        busy -> TimerAction.RETRY_BUSY
+        else -> TimerAction.SCAN
+    }
+}
+
+internal data class MergeInput(val text: String, val box: LineBox, val style: Style)
+
+internal data class MergeStats(
+    val groups: List<List<MergeInput>>,
+    val splitGap: Int,
+    val splitSize: Int,
+    val splitStyle: Int,
+    val splitIndent: Int,
+    val splitSamples: List<String>
+)
+
+internal fun mergeParagraphLines(rows: List<MergeInput>): MergeStats {
+    var splitGap = 0; var splitSize = 0; var splitStyle = 0; var splitIndent = 0
+    val splitSamples = ArrayList<String>(2)
+    val groups = ArrayList<MutableList<MergeInput>>()
+    for (row in rows) {
+        val g = groups.lastOrNull { grp ->
+            val p = grp.last()
+            val heights = grp.map { it.box.height }.sorted()
+            val refH = heights[heights.size / 2].toFloat().coerceAtLeast(1f)
+            val pH = p.box.height.toFloat().coerceAtLeast(1f)
+            val rH = row.box.height.toFloat().coerceAtLeast(1f)
+            val sizeRatio = minOf(refH, rH) / maxOf(refH, rH)
+            val lineRef = maxOf(pH, rH)
+            val gap = row.box.top - p.box.bottom
+            sizeRatio >= 0.70f &&
+                row.style.same(p.style) &&
+                abs(row.box.left - p.box.left) < maxOf(refH, rH) &&
+                gap in (-lineRef * 0.3f).toInt()..(lineRef * 0.75f).toInt()
+        }
+        if (g != null) {
+            g.add(row)
+        } else {
+            if (groups.isNotEmpty()) {
+                val grp = groups.last()
+                val p = grp.last()
+                val heights = grp.map { it.box.height }.sorted()
+                val refH = heights[heights.size / 2].toFloat().coerceAtLeast(1f)
+                val pH = p.box.height.toFloat().coerceAtLeast(1f)
+                val rH = row.box.height.toFloat().coerceAtLeast(1f)
+                val lineRef = maxOf(pH, rH)
+                val gap = row.box.top - p.box.bottom
+                if (gap < (lineRef * 2.2f).toInt()) when {
+                    gap !in (-lineRef * 0.3f).toInt()..(lineRef * 0.75f).toInt() -> splitGap++
+                    minOf(refH, rH) / maxOf(refH, rH) < 0.70f -> {
+                        splitSize++
+                        if (splitSamples.size < 2) splitSamples.add("字号(${p.box.height}->${row.box.height})")
+                    }
+                    !row.style.same(p.style) -> {
+                        splitStyle++
+                        if (splitSamples.size < 2) splitSamples.add("样式(${row.style.diffDesc(p.style)})")
+                    }
+                    abs(row.box.left - p.box.left) >= maxOf(refH, rH) -> {
+                        splitIndent++
+                        if (splitSamples.size < 2) splitSamples.add("缩进(Δx=${row.box.left - p.box.left},行高=${refH.toInt()})")
+                    }
+                }
+            }
+            groups.add(mutableListOf(row))
+        }
+    }
+    return MergeStats(groups, splitGap, splitSize, splitStyle, splitIndent, splitSamples)
+}
+
+internal fun mergeGroupStyle(styles: List<Style>): Style {
+    if (styles.size <= 1) return styles.first()
+    val boldCount = styles.count { it.bold }
+    val majorityBold = boldCount * 2 > styles.size
+    val ratios = styles.map { it.strokeRatio }.sorted()
+    val medianRatio = ratios[ratios.size / 2]
+    val safeStyles = styles.filter { it.maskSafe }
+    val pool = if (safeStyles.isNotEmpty()) safeStyles else styles
+    // 逐行中位纸色，避免仅取首行样式把跨色边界整段刷白
+    val rs = pool.map { Style.rOf(it.paper) }.sorted()
+    val gs = pool.map { Style.gOf(it.paper) }.sorted()
+    val bs = pool.map { Style.bOf(it.paper) }.sorted()
+    val medPaper = (0xFF shl 24) or (rs[rs.size / 2] shl 16) or (gs[gs.size / 2] shl 8) or bs[bs.size / 2]
+    val paperConflict = styles.any { Style.dist(it.paper, medPaper) > 48 }
+    val base = pool.firstOrNull { it.bold == majorityBold } ?: pool[0]
+    val confs = styles.map { it.paperConfidence }.sorted()
+    val medConf = confs[confs.size / 2]
+    val anyLargeWhite = styles.any { it.largeWhiteSuspicious }
+    val groupMaskSafe = safeStyles.size * 2 >= styles.size && !paperConflict && !anyLargeWhite && !base.lowContrast
+    return Style(
+        paper = medPaper,
+        ink = base.ink,
+        bold = majorityBold,
+        lowContrast = base.lowContrast,
+        strokeRatio = medianRatio,
+        maskSafe = groupMaskSafe,
+        paperConfidence = medConf,
+        ringSampled = pool.any { it.ringSampled },
+        largeWhiteSuspicious = anyLargeWhite,
+        ringPaper = base.ringPaper
+    )
+}
+
+private val MATCH_DIGITS_RE = Regex("""\d+""")
+private val MATCH_NON_ALNUM_RE = Regex("""[^a-z0-9\u4e00-\u9fff]+""")
+
+internal fun normSourceText(raw: String) = raw.lowercase(Locale.US).replace(MATCH_NON_ALNUM_RE, "")
+
+internal fun isSubFragmentOf(longerRaw: String, shorterRaw: String): Boolean {
+    val a = normSourceText(longerRaw)
+    val b = normSourceText(shorterRaw)
+    return b.length >= 8 && a.length > b.length && a.contains(b)
+}
+
+internal fun levenshteinDist(a: String, b: String, maxAllowed: Int): Int {
+    if (abs(a.length - b.length) > maxAllowed) return maxAllowed + 1
+    var prev = IntArray(b.length + 1) { it }
+    var curr = IntArray(b.length + 1)
+    for (i in 1..a.length) {
+        curr[0] = i
+        var rowMin = i
+        val ca = a[i - 1]
+        for (j in 1..b.length) {
+            val cost = if (ca == b[j - 1]) 0 else 1
+            val v = minOf(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+            curr[j] = v
+            if (v < rowMin) rowMin = v
+        }
+        if (rowMin > maxAllowed) return maxAllowed + 1
+        val tmp = prev; prev = curr; curr = tmp
+    }
+    return prev[b.length]
+}
+
+/** 判定新旧两段 OCR 文本是否为同一原文（容忍大小写、标点及少量 OCR 抖动，拒绝串行模板撞车） */
+internal fun isSameSourceTextHelper(oldRaw: String, newRaw: String): Boolean {
+    val a = normSourceText(oldRaw)
+    val b = normSourceText(newRaw)
+    if (a.isEmpty() || b.isEmpty()) return false
+    if (a == b) return true
+    // 1. 关键数字强校验：避免 "382 points ... 149 comments" 被 "95 points ... 10 comments" 误锁
+    val da = MATCH_DIGITS_RE.findAll(oldRaw).map { it.value }.toList()
+    val db = MATCH_DIGITS_RE.findAll(newRaw).map { it.value }.toList()
+    if (da.isNotEmpty() && db.isNotEmpty() && da != db) {
+        val overlap = da.count { it in db }
+        if (overlap == 0 || overlap * 2 < maxOf(da.size, db.size)) return false
+    }
+    // 2. 子串包含，需短串占比足够高
+    val shorter = minOf(a.length, b.length)
+    val longer = maxOf(a.length, b.length)
+    if (shorter >= 6 && (a.contains(b) || b.contains(a)) && shorter.toFloat() / longer >= 0.65f) return true
+    // 3. 归一化编辑相似度
+    val dist = levenshteinDist(a, b, maxAllowed = (longer * 0.30f).toInt().coerceAtLeast(2))
+    val sim = 1f - dist.toFloat() / longer
+    return sim >= 0.72f
+}
+
+/**
+ * 判定已译旧块与新识别段是否属于同一段落（含“整段覆盖子碎片”或“完整段升级旧碎片”），
+ * 避免同一段落因偶发断行差异被误判为错行旧块而反复删除闪烁。
+ */
+internal fun isSameOrCoveringSource(oldRaw: String, newRaw: String, oldSuspectDrift: Boolean): Boolean {
+    if (oldSuspectDrift) return normSourceText(oldRaw) == normSourceText(newRaw)
+    if (isSameSourceTextHelper(oldRaw, newRaw)) return true
+    if (isSubFragmentOf(oldRaw, newRaw) || isSubFragmentOf(newRaw, oldRaw)) return true
+    return false
+}
+
 class Label(
     private val box: Rect,
     private val zh: String?,
     private val look: Style,
     private val size: Float,
     private val maxRight: Int,
-    internal val key: String = ""
+    internal val key: String = "",
+    private var prepared: PreparedLayout? = null,
+    private val alpha: Int = 255,
+    private val lineBoxes: List<LineBox> = emptyList()
 ) {
     val hasText get() = zh != null
+    private val maskPaint = Paint().apply {
+        color = look.paper or (0xFF shl 24)
+        style = Paint.Style.FILL
+        alpha = 255 // 104：遮罩恒不透明，只淡文字，防预测态重影露原文
+    }
+
+    private fun ensurePrepared(): PreparedLayout? {
+        val text = zh ?: return null
+        prepared?.let { return it }
+        val built = buildPreparedLayout(text, box.width(), box.height(), look, size, maxRight - box.left, key)
+        prepared = built
+        return built
+    }
+
+    fun drawMask(c: Canvas) {
+        if (!look.maskSafe) return
+        ensurePrepared() ?: return
+        // Per-line mask: cover each original line (top lines included), not the full paragraph box.
+        c.save()
+        c.clipRect(box.left, box.top, box.right, box.bottom)
+        for (r in MaskGeometry.lineMaskRects(LineBox(box.left, box.top, box.right, box.bottom), lineBoxes)) {
+            c.drawRect(r.left.toFloat(), r.top.toFloat(), r.right.toFloat(), r.bottom.toFloat(), maskPaint)
+        }
+        c.restore()
+    }
+
+    fun drawText(c: Canvas) {
+        if (!look.maskSafe) return
+        val p = ensurePrepared() ?: return
+        val top = box.top + maxOf(0, (box.height() - p.layout.height) / 2)
+        c.save(); c.clipRect(box.left, box.top, maxRight, box.bottom)
+        if (alpha < 255) {
+            val right = maxOf(box.right, box.left + p.width) + 8f
+            val bottom = top + p.layout.height + 8f
+            val layer = c.saveLayerAlpha(box.left - 8f, top - 8f, right, bottom, alpha.coerceIn(0, 255))
+            c.translate(box.left.toFloat(), top.toFloat()); p.layout.draw(c)
+            c.restoreToCount(layer)
+        } else {
+            c.save(); c.translate(box.left.toFloat(), top.toFloat()); p.layout.draw(c); c.restore()
+        }
+        c.restore()
+    }
 
     fun draw(c: Canvas) {
-        val text = zh ?: return
-        val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { color = look.ink; isFakeBoldText = look.bold; textSize = size }
-        // 放不下时：先向右借空白，再收行距，最后才缩字（不低于 80%）
-        val width = maxOf(box.width(), minOf(maxRight - box.left, paint.measureText(text).toInt() + 2))
-        fun build(spacing: Float) = StaticLayout.Builder.obtain(text, 0, text.length, paint, maxOf(1, width))
-            .setIncludePad(false).setLineSpacing(0f, spacing).build()
-        var layout = build(1.1f)
-        if (layout.height > box.height() + 6) layout = build(1.0f)
-        while (layout.height > box.height() + 6 && paint.textSize > size * 0.8f) { paint.textSize -= 1f; layout = build(1.0f) }
-        if (key.isNotEmpty() && layout.height > box.height() + 12) {
-            if (clipped.size > 2000) clipped.clear()
-            if (clipped.add(java.util.Objects.hash(key, box.width(), box.height()))) {
-                overflowCount.incrementAndGet()
-                val s0 = "%.1f".format(java.util.Locale.US, size)
-                val s1 = "%.1f".format(java.util.Locale.US, paint.textSize)
-                L.i("排版", "译文高度溢出 原框=${box.width()}x${box.height()}(右借=${width - box.width()}) 译高=${layout.height}(${layout.lineCount}行) 字号=$s0->$s1 ${L.preview(text, 40)}")
+        drawMask(c)
+        drawText(c)
+    }
+
+    companion object {
+        internal fun buildPreparedLayout(
+            text: String,
+            boxW: Int,
+            boxH: Int,
+            look: Style,
+            size: Float,
+            availW: Int,
+            key: String
+        ): PreparedLayout {
+            val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = look.ink
+                isFakeBoldText = look.bold
+                textSize = size
             }
+            // 放不下时：先向右借空白，再收行距，最后才缩字（不低于 80%）
+            val width = maxOf(boxW, minOf(availW, paint.measureText(text).toInt() + 2))
+            fun build(spacing: Float): StaticLayout {
+                val lineH = (paint.fontMetrics.descent - paint.fontMetrics.ascent).toInt().coerceAtLeast(1)
+                return StaticLayout.Builder.obtain(text, 0, text.length, paint, maxOf(1, width))
+                    .setIncludePad(false).setLineSpacing(0f, spacing)
+                    .setMaxLines(MaskGeometry.maxLines(boxH + 6, (lineH * spacing).toInt().coerceAtLeast(1)))
+                    .setEllipsize(android.text.TextUtils.TruncateAt.END)
+                    .build()
+            }
+            fun ellipsized(l: StaticLayout): Boolean =
+                l.lineCount > 0 && l.getEllipsisCount(l.lineCount - 1) > 0
+            var layout = build(1.1f)
+            if (layout.height > boxH + 6 || ellipsized(layout)) layout = build(1.0f)
+            // Shrink to 60% BEFORE any ellipsis: maxLines+END-ellipsize fits height while
+            // silently truncating, so ellipsized alone must trigger shrinking.
+            while (MaskGeometry.needsShrink(layout.height, boxH, ellipsized(layout), paint.textSize, size * 0.6f)) {
+                paint.textSize = maxOf(size * 0.6f, paint.textSize - 1f)
+                layout = build(1.0f)
+            }
+            // Still overflowing at 60%: middle-ellipsize (any tail, numeric or not),
+            // never END-truncate the tail or drop a negation flipping meaning.
+            if (ellipsized(layout)) {
+                fun buildText(t: String): StaticLayout =
+                    StaticLayout.Builder.obtain(t, 0, t.length, paint, maxOf(1, width))
+                        .setIncludePad(false).setLineSpacing(0f, 1.0f)
+                        .setMaxLines(MaskGeometry.maxLines(boxH + 6, ((paint.fontMetrics.descent - paint.fontMetrics.ascent) * 1.0f).toInt().coerceAtLeast(1)))
+                        .setEllipsize(android.text.TextUtils.TruncateAt.END).build()
+                var keepHead = text.length / 2
+                var shortened = MaskGeometry.ellipsizeMiddle(text, keepHead)
+                while (keepHead >= 8) {
+                    shortened = MaskGeometry.ellipsizeMiddle(text, keepHead)
+                    layout = buildText(shortened)
+                    if (!ellipsized(layout)) break
+                    keepHead -= 8
+                }
+                // Still overflowing: shrink below 60% (to 40%) so the whole
+                // head…negation/numbers…tail survives; never accept END truncation.
+                while (ellipsized(layout) &&
+                    MaskGeometry.needsShrink(layout.height, boxH, true, paint.textSize, MaskGeometry.overflowMinSize(size))) {
+                    paint.textSize = maxOf(MaskGeometry.overflowMinSize(size), paint.textSize - 1f)
+                    layout = buildText(shortened)
+                }
+                // Extreme narrow box at 40%: trim head/tail further before giving up.
+                var kh = 8; var kt = 20
+                while (ellipsized(layout) && (kh > 2 || kt > 6)) {
+                    if (kt > 6) kt -= 2 else kh -= 2
+                    shortened = MaskGeometry.ellipsizeMiddle(text, kh, kt)
+                    layout = buildText(shortened)
+                }
+            }
+            if (key.isNotEmpty() && layout.height > boxH + 12) {
+                if (clipped.size > 2000) clipped.clear()
+                if (clipped.add(java.util.Objects.hash(key, boxW, boxH))) {
+                    overflowCount.incrementAndGet()
+                    val s0 = "%.1f".format(java.util.Locale.US, size)
+                    val s1 = "%.1f".format(java.util.Locale.US, paint.textSize)
+                    L.i("排版", "译文高度溢出 原框=${boxW}x${boxH}(右借=${width - boxW}) 译高=${layout.height}(${layout.lineCount}行) 字号=$s0->$s1 ${L.preview(text, 40)}")
+                }
+            }
+            return PreparedLayout(layout, width)
         }
-        // 遮罩略外扩盖住残笔；左侧只扩 2px，避免压到图标
-        c.drawRect(box.left - 2f, box.top - 5f, maxOf(box.right, box.left + width) + 4f,
-            maxOf(box.bottom, box.top + layout.height) + 5f, Paint().apply { color = look.paper })
-        val top = box.top + maxOf(0, (box.height() - layout.height) / 2)
-        c.save(); c.translate(box.left.toFloat(), top.toFloat()); layout.draw(c); c.restore()
     }
 }
 class Frame(val bitmap: Bitmap, val width: Int, val time: Long, val seq: Int, val labels: List<Label>, val black: Boolean)
 
 /** 所有状态只在采集线程读写。每一帧都在当前画面里重新定位文字块。 */
 class Analyzer(private val app: Context, private val io: Handler, private val emit: (Frame) -> Unit) {
-    private class Item(val key: String, val text: String, val box: Rect, val sig: IntArray, val style: Style, val line: Float, val room: Int) { var error = 0f; var miss = 0; var suspectDrift = false }
+    companion object {
+        private val sessionCounter = java.util.concurrent.atomic.AtomicLong()
+        private val blockIdCounter = java.util.concurrent.atomic.AtomicLong()
+        @Volatile private var activeInstance: Analyzer? = null
+        fun signalWake(reason: String) { activeInstance?.wakeFromExternal(reason) }
+    }
+    private val sessionId = sessionCounter.incrementAndGet()
+    private val backoff = StabilizePolicy.StillBackoffController()
+    private val confirmTracker = StabilizePolicy.CandidateConfirmTracker()
+    private val stability = StabilizePolicy.StabilityMetrics()
+    private var prevGrid: ShiftTrack.Grid? = null
+    private var lastCommittedGrid: ShiftTrack.Grid? = null
+    private var stabilityLoggedAt = 0L
+    // 行内横切完整分母诊断
+    private var mlkitLinesTotal = 0
+    private var multiElemLinesTotal = 0
+    private var inlineCandidatePairsTotal = 0
+    private var inlineRejectGapTotal = 0
+    private var leadNearMissTotal = 0
+    private val gapRatioHist = IntArray(4) // <0.5, 0.5~1.0, 1.0~1.8, >=1.8
+    private val sessionFuzzy = SessionFuzzyIndex()
+    private var lastWinEpoch = -1L
+    private var lastActiveLayer = 0
+    private var lastFocusedWinId = -1
+    private var timeoutClears = 0
+    private var staleMaskMaxMs = 0L
+    private var clickableOverlapBlocks = 0
+    private var falseBlockCount = 0
+    private var totalLockChecks = 0
+    private var inlineSplitTotal = 0
+    private var iconVStrippedTotal = 0
+
+    private class Item(
+        val key: String,
+        val text: String,
+        val box: Rect,
+        val sig: IntArray,
+        val style: Style,
+        val line: Float,
+        val room: Int,
+        val displayKey: String = key,
+        val blockId: Long = blockIdCounter.incrementAndGet(),
+        var windowEpoch: Long = 0L,
+        var layerId: Int = 0,
+        var focusId: Int = -1,
+        var appPkg: String? = null,
+        var clickability: InheritancePolicy.Clickability = InheritancePolicy.Clickability.UNKNOWN,
+        var lineBoxes: List<LineBox> = emptyList(),
+        var strippedIconV: Boolean = false,
+        val isFuzzyAlias: Boolean = (displayKey != key)
+    ) {
+        var error = 0f
+        var miss = 0
+        var holdSinceMs = 0L
+        var suspectDrift = false
+        var patch: ShiftTrack.Patch? = null
+        var trackState = ShiftTrack.TrackState.VERIFIED
+        var predictedFrames = 0
+        var isFixed = false
+        var fixedStreak = 0
+        var regionId = 1
+        var textVersion = 1
+        var anchorBox: LineBox = LineBox(box.left, box.top, box.right, box.bottom)
+        var anchorLine: Float = line
+        var replaceCount: Int = 0
+        /** Per-line mask coords must move with the box while scrolling, else they expire. */
+        fun shiftLineBoxes(dx: Int, dy: Int) {
+            if ((dx != 0 || dy != 0) && lineBoxes.isNotEmpty()) {
+                lineBoxes = lineBoxes.map { LineBox(it.left + dx, it.top + dy, it.right + dx, it.bottom + dy) }
+            }
+        }
+        fun setBoxShifted(left: Int, top: Int, right: Int, bottom: Int) {
+            shiftLineBoxes(left - box.left, top - box.top)
+            box.set(left, top, right, bottom)
+            anchorBox = LineBox(box.left, box.top, box.right, box.bottom)
+        }
+        /** Every box move goes through here so lineBoxes translate with it:
+         *  main scroll track, late-OCR alignment and keepalive alike.
+         *  Anchor semantics (103 design, confirmed): anchorBox is the last
+         *  verified/committed position. A verified displacement (patch-tracked
+         *  scroll/late-OCR alignment) re-commits it to the new box, so the
+         *  still-frame deadzone compares OCR candidates against the verified
+         *  position — never against an unverified candidate. OCR jitter alone
+         *  does not move the anchor; only REANCHOR (confirmed) or a verified
+         *  move does. anchorLine is a line height: translation does not change it. */
+        fun moveTo(nl: Int, nt: Int) {
+            shiftLineBoxes(nl - box.left, nt - box.top)
+            box.offsetTo(nl, nt)
+            anchorBox = LineBox(box.left, box.top, box.right, box.bottom)
+        }
+
+        fun toIdentity(translated: Boolean): InheritancePolicy.BlockIdentity =
+            InheritancePolicy.BlockIdentity(
+                blockId = blockId,
+                text = text,
+                normKey = key,
+                box = LineBox(box.left, box.top, box.right, box.bottom),
+                windowEpoch = windowEpoch,
+                layerId = layerId,
+                focusId = focusId,
+                appPkg = appPkg,
+                sessionId = 0L, // filled by caller
+                suspectDrift = suspectDrift,
+                translated = translated,
+                clickability = clickability,
+                strippedIconV = strippedIconV
+            )
+    }
     private val ocr = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     private val translator = Translator(app) { io.post { publish(); schedule() } }
     init { Translator.shown = translator }
     private var items = listOf<Item>()
     private var sums = IntArray(0); private var cols = 0
     private var profile = IntArray(0); private var shift = 0
+    // 横向位移：抽样网格与列剖面
+    private var grid: ShiftTrack.Grid? = null
+    private var colProfile = IntArray(0)
+    private var shiftX = 0
+    private val shiftHistory = ShiftTrack.ShiftHistory(64)
+    private var lastTrustedDx = 0
+    private var lastTrustedDy = 0
+    private var lastFrameTrusted = false
+    private var lastScrollArea: Rect? = null
+    private var predictedCount = 0
+    private var dropLateChain = 0
+    private var dropLateWindow = 0
     private var last: Bitmap? = null
     private var width = 0
     private var time = 0L
@@ -73,6 +564,7 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
     private var lastErrorShown: String? = null
     private var frames = 0; private var lostTrack = 0; private var lostOverlap = 0; private var holdCount = 0
     private var prepNs = 0L; private var trackNs = 0L; private var maxShift = 0; private var since = 0L
+    private var maxTrackNs = 0L; private var budgetStops = 0; private var probeSamples = 0L
     private var skipShade = 0; private var skipUnstable = 0; private var skipBusy = 0; private var skipPwd = 0
     private var ocrDone = 0; private var ocrSumMs = 0L; private var ocrMaxMs = 0L
     private var totalFixed = 0; private var totalMiss = 0
@@ -86,71 +578,421 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
     private var scrolling = false
     private var settleAt = 0L
     private var settlePending = false
+    private var stillFrames = 0
+    // 复用单张 OCR 快照位图，避免每次扫描反复分配/释放 ~18MB Native 位图导致堆碎片
+    private var shotBuf: Bitmap? = null
+    private var shotCanvas: Canvas? = null
+    private var pendingShotRecycle = false
+    // 跨帧复用译文 StaticLayout，避免 60fps 滚动时每帧重建排版
+    private val layoutCache = object : LinkedHashMap<LayoutKey, PreparedLayout>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<LayoutKey, PreparedLayout>?): Boolean = size > 64
+    }
     private var filterSampleAt = 0L
     private var styleLoggedAt = 0L
     private var bigSig = ""
     private var bigLoggedAt = 0L
     private var driftLoggedAt = 0L
     private var tierFrozenLoggedAt = 0L
+    private val retainedOldSince = HashMap<Long, Long>() // 104 lag保留旧块过期硬上限
+    private val retainedPendingNew = HashMap<Long, List<String>>() // old blockId -> deferred new keys (pending storage)
+    private val retainedExitReasons = HashMap<String, Int>()
+    private val retainedExitDurMs = HashMap<String, Long>()
+    private fun retainedExit(reason: String, blockId: Long, nowMs: Long) {
+        val since = retainedOldSince.remove(blockId) ?: return // count once per retained episode
+        retainedPendingNew.remove(blockId)
+        retainedExitReasons[reason] = (retainedExitReasons[reason] ?: 0) + 1
+        retainedExitDurMs[reason] = (retainedExitDurMs[reason] ?: 0L) + (nowMs - since).coerceAtLeast(0L)
+    }
+    private fun retainedExitSummary(): String = retainedExitReasons.entries.joinToString(",") { (r, n) ->
+        "$r=$n/${if (n > 0) (retainedExitDurMs[r] ?: 0L) / n else 0L}ms"
+    }
 
-    init { overflowCount.set(0); clipped.clear() }
+    init {
+        overflowCount.set(0)
+        clipped.clear()
+        activeInstance = this
+        stabilityLoggedAt = SystemClock.uptimeMillis()
+    }
 
-    fun statusBrief() = "现有=${items.size}块 已译=${items.count { translator.cache.containsKey(it.key) }} 识别忙=$busy 已扫=$scanSeq"
+    private fun wakeFromExternal(reason: String) {
+        io.post {
+            if (closed) return@post
+            backoff.wake(reason)
+            stability.recordWake(reason)
+            confirmTracker.clearAll()
+            if (!busy && last != null) {
+                io.removeCallbacks(later)
+                io.post(later)
+            }
+        }
+    }
+
+    fun statusBrief(): String {
+        val untranslated = items.any { (!translator.cache.containsKey(it.displayKey) || translator.isPartial(it.displayKey)) && !translator.isGiveUp(it.key) && !translator.isGiveUp(it.displayKey) }
+        return "现有=${items.size}块 已译=${items.count { translator.cache.containsKey(it.displayKey) }} 放弃=${translator.giveUpCount()} 识别忙=$busy 静止=${backoff.settled}(${backoff.whyNotSettled(untranslated)}) 已扫=$scanSeq"
+    }
 
     fun summary(): String {
         val avgOcr = if (ocrDone > 0) ocrSumMs / ocrDone else 0L
-        return "扫描=${scanSeq}次(成$ocrDone) OCR均耗时=${avgOcr}ms/最大=${ocrMaxMs}ms 无障碍累计纠正=${totalFixed}处(未命中=$totalMiss) 排版溢出=${overflowCount.get()}处；${translator.summary()}"
+        val histStr = "<0.5:${gapRatioHist[0]},0.5~1:${gapRatioHist[1]},1~1.8:${gapRatioHist[2]},>=1.8:${gapRatioHist[3]}"
+        return "扫描=${scanSeq}次(成$ocrDone) OCR均耗时=${avgOcr}ms/最大=${ocrMaxMs}ms 无障碍累计纠正=${totalFixed}处(未命中=$totalMiss) 排版溢出=${overflowCount.get()}处；横切诊断(行=$mlkitLinesTotal/多词行=$multiElemLinesTotal/候选对=$inlineCandidatePairsTotal/触发=$inlineSplitTotal/间距拒=$inlineRejectGapTotal/首字近距=$leadNearMissTotal/直方图[$histStr])；稳定度[${stability.formatSummary()}]；${translator.summary()}"
     }
 
     fun stop() { io.removeCallbacks(later); translator.clear() }
-    fun close() { if (closed) return; closed = true; stop(); translator.close(); ocr.close(); items = emptyList(); last = null }
+    fun close() {
+        if (closed) return
+        closed = true
+        if (activeInstance === this) activeInstance = null
+        confirmTracker.clearAll()
+        prevGrid = null
+        lastCommittedGrid = null
+        stop()
+        translator.close()
+        ocr.close()
+        items = emptyList()
+        sessionFuzzy.clearAll()
+        last = null
+        sums = IntArray(0)
+        profile = IntArray(0)
+        grid = null; colProfile = IntArray(0)
+        shiftHistory.clear()
+        lastTrustedDx = 0; lastTrustedDy = 0; lastFrameTrusted = false
+        layoutCache.clear()
+        if (busy) {
+            pendingShotRecycle = true
+        } else {
+            shotBuf?.let { if (!it.isRecycled) it.recycle() }
+            shotBuf = null
+            shotCanvas = null
+        }
+    }
 
     fun onFrame(b: Bitmap, w: Int, t: Long) {
         last = b; width = w; time = t; seq++
         val tPrep = System.nanoTime()
+        val prevG = grid?.let { pg ->
+            val oldPrev = prevGrid
+            val buf = if (oldPrev != null && oldPrev.w == pg.w && oldPrev.h == pg.h) oldPrev.v else IntArray(pg.v.size)
+            System.arraycopy(pg.v, 0, buf, 0, pg.v.size)
+            ShiftTrack.Grid(pg.w, pg.h, buf).also { prevGrid = it }
+        }
         prepare(b)
+        val frameGridDiff = StabilizePolicy.computeGridDiff(prevG, grid)
         estimateShift(b.height)
+        estimateShiftX()
         val tTrack = System.nanoTime()
         prepNs += tTrack - tPrep
-        maxShift = maxOf(maxShift, abs(shift))
+        maxShift = maxOf(maxShift, abs(shift), abs(shiftX))
         val before = items.size
-        val tracked = items.filter { n ->
-            if (track(b, n)) { n.miss = 0; true }
-            else if (n.miss < 2 && nearlySame(n)) { n.miss++; holdCount++; true }
-            else { if (lostErrors.size < 400) lostErrors.add(n.error); false }
+        val motionBudget = ShiftTrack.frameBudget()
+        val ovSvc = OverlayService.instance
+        val winEpoch = ovSvc?.windowEpoch ?: 0L
+        val winChanged = lastWinEpoch >= 0L && winEpoch != lastWinEpoch
+        val winBlocked = ovSvc != null && (ovSvc.shade || ovSvc.unstable)
+        if (winChanged || winBlocked) {
+            if (items.isNotEmpty()) {
+                val cleared = items.size
+                items = emptyList()
+                sessionFuzzy.clearAll()
+                if (winChanged) L.i("保活", "窗口代次变化($lastWinEpoch->$winEpoch)，立即清场 $cleared 块")
+            }
+            lastWinEpoch = winEpoch
+        } else if (lastWinEpoch < 0L) {
+            lastWinEpoch = winEpoch
         }
+        val predDx = if (lastFrameTrusted) lastTrustedDx else 0
+        val predDy = if (lastFrameTrusted) lastTrustedDy else 0
+        val frameW = minOf(b.width, if (width > 0) width else b.width)
+        val frameH = b.height
+        val scrollArea = lastScrollArea
+        val g = grid
+
+        class Pending(val item: Item, var match: ShiftTrack.Match, val verticalDy: Int?)
+        val verifiedItems = ArrayList<Item>(items.size)
+        val observations = ArrayList<ShiftTrack.BlockObservation>(items.size)
+        val pending = ArrayList<Pending>()
+
+        fun applyOffsetIfVisible(n: Item, dx: Int, dy: Int): Boolean {
+            val r = n.box
+            val nl = r.left + dx
+            val nt = r.top + dy
+            val visAfter = minOf(nl + r.width(), frameW) - maxOf(nl, 0)
+            if (r.width() <= 0 || visAfter < r.width() * 0.35f || nt + r.height() <= 0 || nt >= frameH) return false
+            n.moveTo(nl, nt)
+            return true
+        }
+
+        // Phase 1: 零搜索预算快路径（原位固定栏 -> 上一帧可信位移预测 -> 纵向行和快路径）
+        for (n in items) {
+            val r = n.box
+            n.regionId = if (scrollArea == null || scrollArea.contains(r.centerX(), r.centerY())) 1 else 0
+            val visW = minOf(r.right, frameW) - maxOf(r.left, 0)
+            if (r.width() <= 0 || visW < r.width() * 0.35f || r.bottom <= 0 || r.top >= frameH) {
+                if (lostErrors.size < 400) lostErrors.add(n.error)
+                continue
+            }
+            val vTop = trackVertical(b, n, 96)
+            val vDy = vTop?.let { it - r.top }
+            val p = n.patch
+            if (g == null || p == null) {
+                if (vDy != null && applyOffsetIfVisible(n, 0, vDy)) {
+                    n.trackState = ShiftTrack.TrackState.VERIFIED
+                    n.predictedFrames = 0
+                    n.miss = 0; n.holdSinceMs = 0L
+                    if (n.regionId == 0) { n.isFixed = true } else if (vDy == 0 && (abs(shift) >= 4 || abs(shiftX) >= 4)) { n.fixedStreak++; n.isFixed = n.fixedStreak >= 2 } else { n.fixedStreak = 0; n.isFixed = false }
+                    verifiedItems.add(n)
+                    observations.add(ShiftTrack.BlockObservation(n.regionId, n.isFixed, 0, vDy, true))
+                } else {
+                    if (lostErrors.size < 400) lostErrors.add(n.error)
+                }
+                continue
+            }
+            val m1 = ShiftTrack.track(
+                g, p, r.left, r.top, r.right, r.bottom,
+                verticalDy = vDy, hintDx = 0, hintDy = shift,
+                maxSearch = 96, frameW = frameW, frameH = frameH,
+                budget = motionBudget, allow2D = false, predDx = predDx, predDy = predDy
+            )
+            if (m1.ok && m1.status == ShiftTrack.MatchStatus.VERIFIED) {
+                if (applyOffsetIfVisible(n, m1.dx, m1.dy)) {
+                    n.trackState = ShiftTrack.TrackState.VERIFIED
+                    n.predictedFrames = 0
+                    n.miss = 0; n.holdSinceMs = 0L
+                    if (n.regionId == 0) { n.isFixed = true } else if (m1.dx == 0 && m1.dy == 0 && !p.flat && (abs(shift) >= 4 || abs(shiftX) >= 4)) { n.fixedStreak++; n.isFixed = n.fixedStreak >= 2 } else { n.fixedStreak = 0; n.isFixed = false }
+                    verifiedItems.add(n)
+                    observations.add(ShiftTrack.BlockObservation(n.regionId, n.isFixed, m1.dx, m1.dy, true))
+                } else {
+                    if (lostErrors.size < 400) lostErrors.add(n.error)
+                }
+            } else {
+                pending.add(Pending(n, m1, vDy))
+            }
+        }
+
+        // Phase 2: 门控 2D 搜索（仅在存在横移证据时开启，且按块切分子预算防止前几块饿死后续块）
+        val engage2D = pending.isNotEmpty() && (
+            abs(shiftX) >= 4 ||
+            abs(predDx) >= 4 ||
+            (abs(shiftX) >= 2 && pending.size >= 2)
+        )
+        val stillPending = ArrayList<Pending>(pending.size)
+        if (engage2D && g != null) {
+            val ordered = pending.sortedByDescending { translator.cache.containsKey(it.item.displayKey) }
+            for ((idx, entry) in ordered.withIndex()) {
+                val n = entry.item
+                val p = n.patch
+                if (p == null || entry.match.status == ShiftTrack.MatchStatus.FLAT) {
+                    stillPending.add(entry)
+                    continue
+                }
+                val cap = ShiftTrack.perBlockBudget(
+                    globalRemaining = motionBudget.remainingSamples,
+                    remainingBlocks = ordered.size - idx,
+                    floorSamples = 6_000,
+                    ceilingSamples = 24_000
+                )
+                val blockBudget = motionBudget.child(cap)
+                val r = n.box
+                val m2 = ShiftTrack.track(
+                    g, p, r.left, r.top, r.right, r.bottom,
+                    verticalDy = entry.verticalDy, hintDx = shiftX, hintDy = shift,
+                    maxSearch = 96, frameW = frameW, frameH = frameH,
+                    budget = blockBudget, allow2D = true, predDx = predDx, predDy = predDy
+                )
+                if (m2.ok && m2.status == ShiftTrack.MatchStatus.VERIFIED) {
+                    if (applyOffsetIfVisible(n, m2.dx, m2.dy)) {
+                        n.trackState = ShiftTrack.TrackState.VERIFIED
+                        n.predictedFrames = 0
+                        n.miss = 0; n.holdSinceMs = 0L
+                        if (n.regionId == 0) { n.isFixed = true } else if (m2.dx == 0 && m2.dy == 0 && !p.flat && (abs(shift) >= 4 || abs(shiftX) >= 4)) { n.fixedStreak++; n.isFixed = n.fixedStreak >= 2 } else { n.fixedStreak = 0; n.isFixed = false }
+                        verifiedItems.add(n)
+                        observations.add(ShiftTrack.BlockObservation(n.regionId, n.isFixed, m2.dx, m2.dy, true))
+                    } else {
+                        if (lostErrors.size < 400) lostErrors.add(n.error)
+                    }
+                } else {
+                    entry.match = m2
+                    stillPending.add(entry)
+                }
+            }
+        } else {
+            stillPending.addAll(pending)
+        }
+
+        // Phase 3: 排除固定栏的区域共识 + 三态生命周期（已验证 / 最多1帧半透明预测 / 失跟立即隐藏，绝不原位滞留旧坐标）
+        val scrollCandidates = items.count { it.regionId == 1 && !it.isFixed }
+        val minSupport = if (scrollCandidates >= 4) 3 else 2
+        val consensus = ShiftTrack.computeConsensusShift(observations, regionId = 1, minSupport = minSupport, tolerancePx = 16)
+        val tracked = ArrayList<Item>(items.size)
+        tracked.addAll(verifiedItems)
+        for (entry in stillPending) {
+            val n = entry.item
+            val regionConsensus = if (n.regionId == 1) consensus else null
+            val p = n.patch
+            // 若同区有可靠共识位移，先用一次低成本直接验证尝试升级为 VERIFIED
+            if (!n.isFixed && regionConsensus != null && g != null && p != null && !p.flat) {
+                val cs = ShiftTrack.score(g, p, n.box.left, n.box.top, regionConsensus.dx, regionConsensus.dy)
+                val consensusLimit = if (regionConsensus.supportCount >= 3) ShiftTrack.GOOD * 1.25f else ShiftTrack.GOOD
+                if (cs in 0f..consensusLimit && applyOffsetIfVisible(n, regionConsensus.dx, regionConsensus.dy)) {
+                    n.trackState = ShiftTrack.TrackState.VERIFIED
+                    n.predictedFrames = 0
+                    n.miss = 0; n.holdSinceMs = 0L
+                    tracked.add(n)
+                    continue
+                }
+            }
+            val outcome = ShiftTrack.resolveBlockLifecycle(entry.match, n.isFixed, n.predictedFrames, regionConsensus)
+            when (outcome.state) {
+                ShiftTrack.TrackState.VERIFIED -> {
+                    if (applyOffsetIfVisible(n, outcome.dx, outcome.dy)) {
+                        n.trackState = ShiftTrack.TrackState.VERIFIED
+                        n.predictedFrames = 0
+                        n.miss = 0; n.holdSinceMs = 0L
+                        tracked.add(n)
+                    } else if (lostErrors.size < 400) lostErrors.add(n.error)
+                }
+                ShiftTrack.TrackState.PREDICTED -> {
+                    val nowMs = SystemClock.uptimeMillis()
+                    val clipped = InheritancePolicy.canRenewKeepalive(
+                        missCount = n.miss,
+                        sameWindowAndLayer = (n.windowEpoch == winEpoch && !winBlocked),
+                        displacementVerified = (regionConsensus != null || lastFrameTrusted),
+                        suspectDrift = n.suspectDrift,
+                        dx = outcome.dx,
+                        dy = outcome.dy,
+                        box = LineBox(n.box.left, n.box.top, n.box.right, n.box.bottom),
+                        frameW = frameW,
+                        frameH = frameH
+                    )
+                    if (clipped != null) {
+                        n.setBoxShifted(clipped.left, clipped.top, clipped.right, clipped.bottom)
+                        n.trackState = ShiftTrack.TrackState.PREDICTED
+                        n.predictedFrames = outcome.predictedFrames
+                        if (n.holdSinceMs == 0L) n.holdSinceMs = nowMs
+                        staleMaskMaxMs = maxOf(staleMaskMaxMs, nowMs - n.holdSinceMs)
+                        n.miss++
+                        holdCount++
+                        predictedCount++
+                        tracked.add(n)
+                    } else {
+                        if (n.miss >= InheritancePolicy.MAX_GRACE_MISSES) timeoutClears++
+                        n.trackState = ShiftTrack.TrackState.LOST
+                        if (lostErrors.size < 400) lostErrors.add(n.error)
+                    }
+                }
+                ShiftTrack.TrackState.LOST -> {
+                    // 改造既有 miss < 2 幽灵保活：仅对已译块在同窗同层且有可信位移支撑时随位移裁剪续命，绝不原地钉死
+                    val hasZh = translator.cache.containsKey(n.displayKey)
+                    val dispDx = regionConsensus?.dx ?: if (lastFrameTrusted) lastTrustedDx else 0
+                    val dispDy = regionConsensus?.dy ?: if (lastFrameTrusted) lastTrustedDy else 0
+                    val dispOk = (regionConsensus != null) || (lastFrameTrusted && abs(shift) < InheritancePolicy.SUSPECT_DRIFT_PX && abs(shiftX) < InheritancePolicy.SUSPECT_DRIFT_PX)
+                    val clipped = if (hasZh) InheritancePolicy.canRenewKeepalive(
+                        missCount = n.miss,
+                        sameWindowAndLayer = (n.windowEpoch == winEpoch && !winBlocked),
+                        displacementVerified = dispOk,
+                        suspectDrift = n.suspectDrift,
+                        dx = dispDx,
+                        dy = dispDy,
+                        box = LineBox(n.box.left, n.box.top, n.box.right, n.box.bottom),
+                        frameW = frameW,
+                        frameH = frameH
+                    ) else null
+                    if (clipped != null) {
+                        val nowMs = SystemClock.uptimeMillis()
+                        n.setBoxShifted(clipped.left, clipped.top, clipped.right, clipped.bottom)
+                        n.trackState = ShiftTrack.TrackState.PREDICTED
+                        n.predictedFrames++
+                        if (n.holdSinceMs == 0L) n.holdSinceMs = nowMs
+                        staleMaskMaxMs = maxOf(staleMaskMaxMs, nowMs - n.holdSinceMs)
+                        n.miss++
+                        holdCount++
+                        predictedCount++
+                        tracked.add(n)
+                    } else {
+                        if (hasZh && n.miss >= InheritancePolicy.MAX_GRACE_MISSES) timeoutClears++
+                        n.trackState = ShiftTrack.TrackState.LOST
+                        if (lostErrors.size < 400) lostErrors.add(n.error)
+                    }
+                }
+            }
+        }
+
+        // 记录逐帧可信位移门禁，供迟到 OCR 累计对齐使用
+        val (frameDx, frameDy, frameTrusted) = when {
+            consensus != null -> Triple(consensus.dx, consensus.dy, !motionBudget.exhausted)
+            abs(shiftX) < 4 && !motionBudget.exhausted && abs(shift) < 400 && (before == 0 || verifiedItems.size * 2 >= before) ->
+                Triple(0, shift, true)
+            else -> Triple(0, 0, false)
+        }
+        shiftHistory.record(ShiftTrack.FrameShiftRecord(seq, t, frameDx, frameDy, frameTrusted, motionBudget.exhausted, winEpoch))
+        lastTrustedDx = frameDx
+        lastTrustedDy = frameDy
+        lastFrameTrusted = frameTrusted
         val kept = ArrayList<Item>()
-        tracked.sortedBy { it.error }.forEach { n ->
+        tracked.sortedWith(
+            compareBy<Item> { it.error >= 0.5f }
+                .thenByDescending { translator.cache.containsKey(it.key) }
+                .thenBy { it.error }
+        ).forEach { n ->
             if (kept.none { overlap(it.box, n.box) }) kept.add(n)
             else if (overlapErrors.size < 400) overlapErrors.add(n.error)
         }
-        if (abs(shift) >= 300) {
+        if (abs(shift) >= 300 || abs(shiftX) >= 300) {
             // 单帧大位移：幸存旧块可能已漂移到别的行，标记为疑似漂移，停稳扫描时按原文内容复核
             var marked = 0
             for (n in kept) if (!n.suspectDrift) { n.suspectDrift = true; marked++ }
             if (marked > 0 && System.currentTimeMillis() - driftLoggedAt > 2000) {
                 driftLoggedAt = System.currentTimeMillis()
-                L.i("跟踪", "单帧大位移 ${shift}px(帧seq=${seq})，标记疑似漂移旧块 ${marked} 个")
+                L.i("跟踪", "单帧大位移 纵${shift}px 横${shiftX}px(帧seq=${seq})，标记疑似漂移旧块 ${marked} 个")
             }
         }
-        if (abs(shift) >= 400 || abs(shift - prevShift) >= 300) {
+        if (abs(shift) >= 400 || abs(shift - prevShift) >= 300 || abs(shiftX) >= 400) {
             abnormalShift++
             if (shiftSamples.size < 3) shiftSamples.add("seq=$seq 位移${prevShift}->${shift}px")
         }
         prevShift = shift
-        // 滑动中 -> 停稳
-        if (abs(shift) >= 4) { scrolling = true; settlePending = false }
-        else if (scrolling) { scrolling = false; settleAt = SystemClock.uptimeMillis(); settlePending = true }
+        // 滑动中 -> 停稳（连续 2 帧静止确认停稳，快速触发扫描）
+        if (abs(shift) >= 4 || abs(shiftX) >= 4) {
+            scrolling = true
+            settlePending = false
+            stillFrames = 0
+        } else if (scrolling) {
+            stillFrames++
+            if (stillFrames >= 2) {
+                scrolling = false
+                settleAt = SystemClock.uptimeMillis()
+                settlePending = true
+            }
+        }
         items = kept
+        // Retained pending new blocks are not in items yet but must block frame-settled.
+        val pendingUntranslatedNow = retainedPendingNew.values.flatten()
+            .any { k -> (!translator.cache.containsKey(k) || translator.isPartial(k)) && !translator.isGiveUp(k) }
+        val hasUntranslatedNow = pendingUntranslatedNow ||
+            items.any { (!translator.cache.containsKey(it.displayKey) || translator.isPartial(it.displayKey)) && !translator.isGiveUp(it.key) && !translator.isGiveUp(it.displayKey) }
+        if (backoff.onFrameMotion(scrolling, winChanged || winBlocked, frameGridDiff.significant, hasUntranslatedNow)) {
+            stability.recordWake(backoff.lastWakeReason)
+            confirmTracker.clearAll()
+        }
+        val nowUptime = SystemClock.uptimeMillis()
+        if (nowUptime - stabilityLoggedAt >= 60_000L) {
+            stabilityLoggedAt = nowUptime
+            L.i("稳定度", "60s汇总：${stability.formatSummary()}")
+            stability.resetWindow()
+        }
         frames++
         lostTrack += before - tracked.size
         lostOverlap += tracked.size - kept.size
-        trackNs += System.nanoTime() - tTrack
+        val tookTrackNs = System.nanoTime() - tTrack
+        trackNs += tookTrackNs
+        maxTrackNs = maxOf(maxTrackNs, tookTrackNs)
+        if (motionBudget.exhausted) budgetStops++
+        probeSamples += motionBudget.usedSamples
         if (t - since > 2_000_000_000L) {
             val prepMs = "%.1f".format(java.util.Locale.US, prepNs / frames / 1e6)
             val trkMs = "%.1f".format(java.util.Locale.US, trackNs / frames / 1e6)
-            val doneCnt = items.count { translator.cache.containsKey(it.key) }
-            L.i("帧", "帧数 $frames(seq=$seq)，预处理均值 ${prepMs}ms，跟踪均值 ${trkMs}ms，最大位移 ${maxShift}px，原位保留 $holdCount 次，丢失 ${lostTrack + lostOverlap} 块(失跟 $lostTrack/重叠 $lostOverlap)，现有 ${items.size} 块，已译 $doneCnt，缓存 ${translator.cache.size}")
+            val doneCnt = items.count { translator.cache.containsKey(it.displayKey) }
+            L.i("帧", "帧数 $frames(seq=$seq)，预处理均值 ${prepMs}ms，跟踪均值 ${trkMs}ms，最大位移 ${maxShift}px，短暂预测 $predictedCount 次，保活续命 $holdCount 次(超时清场=$timeoutClears/最长滞留=${staleMaskMaxMs}ms/挡可点击=$clickableOverlapBlocks/误拦=$falseBlockCount/$totalLockChecks/行内横切=$inlineSplitTotal/去图标v=$iconVStrippedTotal/单飞去重=${translator.duplicateSuppressedCount()})，丢失 ${lostTrack + lostOverlap} 块(失跟 $lostTrack/重叠 $lostOverlap)，现有 ${items.size} 块，已译 $doneCnt，缓存 ${translator.cache.size}，跟踪最大 ${"%.1f".format(java.util.Locale.US, maxTrackNs / 1e6)}ms，2D搜索预算触顶 $budgetStops 帧/抽样 $probeSamples 点，迟到作废(链=$dropLateChain/窗=$dropLateWindow)")
             L.perf(L.drawStats(), "，渲染覆盖丢帧 ${Frames.takeOverwritten()} 次")
             if (skipShade + skipUnstable + skipPwd > 0) {
                 L.i("识别跳过", "周期内跳过扫描：通知栏=$skipShade 窗口切换=$skipUnstable 密码框=$skipPwd 繁忙=$skipBusy")
@@ -159,7 +1001,8 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                 L.i("跟踪", "周期内失跟误差 ${errDist(lostErrors)}；重叠删除误差 ${errDist(overlapErrors)}；异常位移 $abnormalShift 次${if (shiftSamples.isNotEmpty()) " 样本=${shiftSamples.joinToString("; ")}" else ""}")
             }
             lostErrors.clear(); overlapErrors.clear(); abnormalShift = 0; shiftSamples.clear()
-            frames = 0; lostTrack = 0; lostOverlap = 0; holdCount = 0; prepNs = 0; trackNs = 0; maxShift = 0; since = t
+            frames = 0; lostTrack = 0; lostOverlap = 0; holdCount = 0; timeoutClears = 0; staleMaskMaxMs = 0L; prepNs = 0; trackNs = 0; maxShift = 0; since = t
+            maxTrackNs = 0; budgetStops = 0; probeSamples = 0; predictedCount = 0; dropLateChain = 0; dropLateWindow = 0
             skipShade = 0; skipUnstable = 0; skipBusy = 0; skipPwd = 0
         }
         publish(); schedule()
@@ -169,7 +1012,12 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
     private var lastScan = 0L
     private fun schedule() {
         io.removeCallbacks(later)
-        io.postDelayed(later, if (System.currentTimeMillis() - lastScan > 1500) 0L else 250L)
+        val hasUntranslated = retainedPendingNew.isNotEmpty() ||
+            items.any { (!translator.cache.containsKey(it.displayKey) || translator.isPartial(it.displayKey)) && !translator.isGiveUp(it.key) && !translator.isGiveUp(it.displayKey) }
+        val msSince = System.currentTimeMillis() - lastScan
+        val delay = backoff.nextDelayMs(settlePending, msSince, hasUntranslated)
+        backoff.consumeWakePending()
+        io.postDelayed(later, delay)
     }
 
     private fun publish() {
@@ -182,12 +1030,23 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
             else if (wasBlack == true) L.i("画面", "全黑帧恢复正常(seq=$seq)")
             wasBlack = black
         }
-        val sizes = tiers(items.map { it.line })
+        val sizes = tiers(items.map { it.anchorLine }, freezeForSettled = backoff.settled)
         val scale = app.getSharedPreferences("s", 0).getInt("scale", 100) / 100f
         val labels = items.map {
             // 同一行右侧有别的文字块时不越过它
             val next = items.filter { o -> o !== it && o.box.left >= it.box.right && o.box.top < it.box.bottom && o.box.bottom > it.box.top }.minOfOrNull { o -> o.box.left - 8 }
-            Label(Rect(it.box), translator.cache[it.key], it.style, sizes(it.line) * scale, minOf(it.box.right + it.room, next ?: width), it.key)
+            val zh = translator.cache[it.displayKey]
+            val fontSize = sizes(it.anchorLine) * scale
+            val maxR = minOf(it.box.right + it.room, next ?: width)
+            val prep = if (zh != null && it.style.maskSafe) {
+                val lk = LayoutKey(it.displayKey, zh, it.box.width(), it.box.height(), (fontSize * 10f).toInt(), it.style.bold, it.style.ink, maxR - it.box.left)
+                layoutCache[lk] ?: Label.buildPreparedLayout(zh, it.box.width(), it.box.height(), it.style, fontSize, maxR - it.box.left, it.key).also { p ->
+                    layoutCache[lk] = p
+                    stability.recordRelayout()
+                }
+            } else null
+            val labelAlpha = if (it.trackState == ShiftTrack.TrackState.PREDICTED) 140 else 255
+            Label(Rect(it.box), zh, it.style, fontSize, maxR, it.displayKey, prep, labelAlpha, it.lineBoxes)
         }.toMutableList()
         val err = translator.error
         if (err != lastErrorShown) {
@@ -227,12 +1086,27 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
         }
         busy = true
         val id = ++scanSeq
-        val shot = b.copy(Bitmap.Config.ARGB_8888, false)
+        val targetW = minOf(width, b.width)
+        val shot = shotBuf?.takeIf { !it.isRecycled && it.width == targetW && it.height == b.height } ?: run {
+            shotBuf?.let { if (!it.isRecycled) it.recycle() }
+            Bitmap.createBitmap(targetW, b.height, Bitmap.Config.ARGB_8888).also {
+                shotBuf = it
+                shotCanvas = Canvas(it)
+            }
+        }
+        val copyRect = Rect(0, 0, targetW, b.height)
+        shotCanvas!!.drawBitmap(b, copyRect, copyRect, null)
         val at = seq
+        val atTime = time
+        val captureSessionId = sessionId
+        val captureWindowEpoch = service.windowEpoch
+        val capturePkg = service.activePkgName
         val shotSums = sums.copyOf()
+        // 复制一份：后续帧会原地覆盖网格数组，识别结果回来时要用扫描开始时的画面
+        val shotGrid = grid?.let { ShiftTrack.Grid(it.w, it.h, it.v.copyOf()) }
         val began = System.currentTimeMillis()
         service.snapshot { snap -> io.post {
-        if (closed) { shot.recycle(); busy = false; return@post }
+        if (closed) { busy = false; if (pendingShotRecycle) { shotBuf?.let { if (!it.isRecycled) it.recycle() }; shotBuf = null; shotCanvas = null; pendingShotRecycle = false }; return@post }
         var fixed = 0
         val ocrBegan = System.currentTimeMillis()
         ocr.process(InputImage.fromBitmap(shot, 0))
@@ -241,76 +1115,106 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                 val totalMs = System.currentTimeMillis() - began
                 val lag = seq - at
                 ocrDone++; ocrSumMs += ocrMs; ocrMaxMs = maxOf(ocrMaxMs, ocrMs)
-                if (shot.width != last!!.width || shot.height != last!!.height) {
+                val curService = OverlayService.instance
+                if (closed || captureSessionId != sessionId || curService == null ||
+                    curService.windowEpoch != captureWindowEpoch ||
+                    (capturePkg != null && curService.activePkgName != null && capturePkg != curService.activePkgName) ||
+                    (snap.pkg != null && curService.activePkgName != null && snap.pkg != curService.activePkgName)) {
+                    dropLateWindow++
+                    L.i("识别", "#$id 跨窗口/会话作废(lag=$lag, 采集时刻=$atTime, 代次=$captureWindowEpoch->${curService?.windowEpoch}) 耗时=${totalMs}ms")
+                    return@addOnSuccessListener
+                }
+                if (shot.width != minOf(width, last!!.width) || shot.height != last!!.height) {
                     L.i("识别", "#$id 尺寸变化丢弃结果 shot=${shot.width}x${shot.height} now=${last!!.width}x${last!!.height} 耗时=${totalMs}ms")
+                    return@addOnSuccessListener
+                }
+                val accShift = shiftHistory.accumulateTrusted(at, seq, captureWindowEpoch)
+                if (accShift == null) {
+                    dropLateChain++
+                    L.i("跟踪", "扫描#$id 滞后位移链不可信，整批作废(lag=$lag, 耗时=${totalMs}ms)，重新调度扫描")
+                    schedule()
                     return@addOnSuccessListener
                 }
                 val live = sums
                 sums = shotSums
                 val area = snap.content
+                lastScrollArea = area
                 val avoidRects = OverlayService.avoidRectsSnapshot().map { Rect(it).apply { offset(-service.frameLeft, -service.frameTop) } }
                 var rawLines = 0; var dropGarbled = 0; var dropEdge = 0; var dropArea = 0; var dropTiny = 0; var dropOccluded = 0
                 var trimLead = 0; var lowContrast = 0
                 val filterSamples = ArrayList<String>(3)
                 fun filterSample(reason: String, b: Rect, t: String) { if (filterSamples.size < 3) filterSamples.add("$reason${b.toShortString()} ${L.preview(t, 30)}") }
                 val garbledSamples = ArrayList<String>(2)
-                class L1(val text: String, val box: Rect, val style: Style)
-                val rows = result.textBlocks.flatMap { it.lines }.mapNotNull { l ->
+                val isSensitiveCtx = pwd || snap.hasPasswordNode || (wasBlack == true)
+                val effectivePkg = capturePkg ?: snap.pkg
+                translator.prewarmPackageAsync(effectivePkg, isSensitiveCtx)
+                lastActiveLayer = snap.activeLayer
+                lastFocusedWinId = snap.focusedWindowId
+                val inlineSplitLogs = ArrayList<String>(4)
+                var scanInlineSplits = 0
+                var scanIconVStripped = 0
+
+                class L1(val text: String, val box: Rect, val style: Style, val strippedIconV: Boolean = false)
+                val iconVByBox = HashMap<LineBox, Boolean>()
+                val rows = result.textBlocks.flatMap { it.lines }.flatMap { l ->
                     rawLines++
-                    val b = l.boundingBox ?: run { dropTiny++; return@mapNotNull null }
-                    if (garbled(l.text)) {
-                        dropGarbled++
-                        if (garbledSamples.size < 2) garbledSamples.add(L.preview(l.text, 50))
-                        return@mapNotNull null
+                    val b = l.boundingBox ?: run { dropTiny++; return@flatMap emptyList<L1>() }
+                    val elemBoxes = l.elements.mapNotNull { el ->
+                        val eb = el.boundingBox ?: return@mapNotNull null
+                        InlineSplit.ElemBox(el.text, eb.left, eb.top, eb.right, eb.bottom)
                     }
-                    if (avoidRects.isNotEmpty() && isOccludedByOverlay(b, avoidRects)) { dropOccluded++; filterSample("遮挡", b, l.text); return@mapNotNull null }
-                    if (b.top <= 3 || b.bottom >= shot.height - 3) { dropEdge++; filterSample("贴边", b, l.text); return@mapNotNull null }
-                    if (area != null && area.contains(b.centerX(), b.centerY()) && (b.top <= area.top + 6 || b.bottom >= area.bottom - 6)) { dropArea++; filterSample("滚边", b, l.text); return@mapNotNull null }
-                    val r = Rect(b)
-                    if (!r.intersect(0, 0, width, shot.height) || r.height() < 8) { dropTiny++; return@mapNotNull null }
-                    var t = l.text
-                    val e = l.elements
-                    val a0 = e.getOrNull(0)?.boundingBox; val a1 = e.getOrNull(1)?.boundingBox
-                    if (a0 != null && a1 != null && e[0].text.length <= 2 && a1.left - a0.right > a0.height() * 0.6f) {
-                        r.left = a1.left; t = t.removePrefix(e[0].text).trim(); trimLead++
-                    }
-                    val st = Style.sample(shot, r)
-                    if (st.lowContrast) lowContrast++
-                    L1(t, r, st)
-                }.sortedWith(compareBy({ it.box.top }, { it.box.left }))
-                // 只有字号、颜色、粗细一致且左对齐的紧邻行才合并
-                var splitGap = 0; var splitSize = 0; var splitStyle = 0; var splitIndent = 0
-                val splitSamples = ArrayList<String>(2)
-                val groups = ArrayList<MutableList<L1>>()
-                for (row in rows) {
-                    val g = groups.lastOrNull { g ->
-                        val p = g.last(); val h = p.box.height().toFloat()
-                        abs(row.box.height() - h) < h * 0.22f && row.style.same(p.style) &&
-                            abs(row.box.left - p.box.left) < h && row.box.top - p.box.bottom in (-h * 0.3f).toInt()..(h * 0.7f).toInt()
-                    }
-                    if (g != null) g.add(row) else {
-                        if (groups.isNotEmpty()) {
-                            val p = groups.last().last(); val h = p.box.height().toFloat()
-                            val gap = row.box.top - p.box.bottom
-                            if (gap < (h * 2.2f).toInt()) when {
-                                gap !in (-h * 0.3f).toInt()..(h * 0.7f).toInt() -> splitGap++
-                                abs(row.box.height() - h) >= h * 0.22f -> {
-                                    splitSize++
-                                    if (splitSamples.size < 2) splitSamples.add("字号(${p.box.height()}->${row.box.height()})")
-                                }
-                                !row.style.same(p.style) -> {
-                                    splitStyle++
-                                    if (splitSamples.size < 2) splitSamples.add("样式(${row.style.diffDesc(p.style)})")
-                                }
-                                abs(row.box.left - p.box.left) >= h -> {
-                                    splitIndent++
-                                    if (splitSamples.size < 2) splitSamples.add("缩进(Δx=${row.box.left - p.box.left},行高=${h.toInt()})")
-                                }
-                            }
+                    val splitRes = InlineSplit.splitLineByElements(
+                        elements = elemBoxes,
+                        fallbackText = l.text,
+                        fallbackBox = LineBox(b.left, b.top, b.right, b.bottom)
+                    )
+                    mlkitLinesTotal++
+                    if (elemBoxes.size >= 2) {
+                        multiElemLinesTotal++
+                        val mr = splitRes.maxGapRatio
+                        val bucketIdx = when {
+                            mr < 0.5f -> 0
+                            mr < 1.0f -> 1
+                            mr < 1.8f -> 2
+                            else -> 3
                         }
-                        groups.add(mutableListOf(row))
+                        gapRatioHist[bucketIdx]++
                     }
-                }
+                    inlineCandidatePairsTotal += splitRes.candidatePairs
+                    inlineRejectGapTotal += splitRes.rejectedByGap
+                    leadNearMissTotal += splitRes.leadNearMissCount
+                    scanInlineSplits += splitRes.splitCount
+                    scanIconVStripped += splitRes.iconVStripped
+                    trimLead += splitRes.leadTrimmed
+                    for (lg in splitRes.splitLogs) if (inlineSplitLogs.size < 4) inlineSplitLogs.add(lg)
+                    splitRes.segments.mapNotNull { seg ->
+                        val sb = Rect(seg.box.left, seg.box.top, seg.box.right, seg.box.bottom)
+                        if (garbled(seg.text)) {
+                            dropGarbled++
+                            if (garbledSamples.size < 2) garbledSamples.add(L.preview(seg.text, 50))
+                            return@mapNotNull null
+                        }
+                        if (avoidRects.isNotEmpty() && isOccludedByOverlay(sb, avoidRects)) { dropOccluded++; filterSample("遮挡", sb, seg.text); return@mapNotNull null }
+                        if (sb.top <= 3 || sb.bottom >= shot.height - 3) { dropEdge++; filterSample("贴边", sb, seg.text); return@mapNotNull null }
+                        if (area != null && area.contains(sb.centerX(), sb.centerY()) && (sb.top <= area.top + 6 || sb.bottom >= area.bottom - 6)) { dropArea++; filterSample("滚边", sb, seg.text); return@mapNotNull null }
+                        val r = Rect(sb)
+                        if (!r.intersect(0, 0, width, shot.height) || r.height() < 8) { dropTiny++; return@mapNotNull null }
+                        val st = Style.sample(shot, r)
+                        if (st.lowContrast) lowContrast++
+                        if (seg.strippedTrailingIconV) iconVByBox[LineBox(r.left, r.top, r.right, r.bottom)] = true
+                        L1(seg.text, r, st, seg.strippedTrailingIconV)
+                    }
+                }.sortedWith(compareBy({ it.box.top }, { it.box.left }))
+                inlineSplitTotal += scanInlineSplits
+                iconVStrippedTotal += scanIconVStripped
+                // 按组中位行高（容差 30%）、颜色与连续粗细差、左对齐及行距合并正文段落
+                val merged = mergeParagraphLines(rows.map { MergeInput(it.text, LineBox(it.box.left, it.box.top, it.box.right, it.box.bottom), it.style) })
+                val splitGap = merged.splitGap
+                val splitSize = merged.splitSize
+                val splitStyle = merged.splitStyle
+                val splitIndent = merged.splitIndent
+                val splitSamples = merged.splitSamples
+                val groups = merged.groups.map { grp -> grp.map { m -> L1(m.text, Rect(m.box.left, m.box.top, m.box.right, m.box.bottom), m.style, iconVByBox[m.box] == true) } }
                 fun exact(box: Rect, t: String) = snap.texts.firstOrNull { (b, s) ->
                     b.contains(box.centerX(), box.centerY()) && close(s, t) }?.second
                 var missNoBox = 0; var missLen = 0; var missSim = 0; var dropNoAlpha = 0
@@ -344,14 +1248,63 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                     val joined = g.joinToString(" ") { it.text }
                     val whole = exact(r, joined)
                     var rowFixed = 0
-                    var text = whole ?: g.joinToString(" ") { row -> exact(row.box, row.text)?.also { fixed++; rowFixed++ } ?: row.text }
+                    val usedA11yInGroup = HashSet<String>()
+                    var text = whole ?: g.joinToString(" ") { row ->
+                        val matched = exact(row.box, row.text)
+                        if (matched != null && usedA11yInGroup.add(matched)) {
+                            fixed++; rowFixed++; matched
+                        } else row.text
+                    }
                     if (whole != null) fixed++ else if (rowFixed == 0) recordMiss(r, joined)
                     if (text.count { it in 'a'..'z' || it in 'A'..'Z' } < 3) { dropNoAlpha++; filterSample("少字", r, text); return@mapNotNull null }
                     text = text.replace('\n', ' ').replace(Regex("""\bAl\b(?= (?i:art|services|headhunter|video|agent|model))"""), "AI")
-                    var key = text.lowercase().filter { it.isLetterOrDigit() }
-                    (items.map { it.key } + translator.cache.keys).firstOrNull { similar(it, key) }?.let { key = it }
+                    text = DuplicateSentenceGuard.dedupConsecutive(text)
+                    val normKey = CacheKeys.losslessNormKey(text)
+                    if (normKey.isEmpty()) return@mapNotNull null
+                    val lb = LineBox(r.left, r.top, r.right, r.bottom)
+                    val clickability = InheritancePolicy.resolveClickability(lb, snap.nodeMetas)
+                    val strippedV = g.any { it.strippedIconV }
+                    // 统一检索管线：1. exact (内存) -> 2. norm (SQLite 磁盘) -> 3. 会话内区域门控 fuzzy（绝不回写磁盘、绝不链式传递）
+                    val exactHit = translator.lookupExactOrDisk(normKey, text)
+                    val displayKey = if (exactHit != null) {
+                        normKey
+                    } else {
+                        sessionFuzzy.findMatch(
+                            candidateRaw = text,
+                            candidateBox = lb,
+                            windowEpoch = captureWindowEpoch,
+                            sessionId = captureSessionId,
+                            sourceLang = "en",
+                            hasTranslation = { translator.cache.containsKey(it) }
+                        )?.normKey ?: normKey
+                    }
                     val heights = g.map { it.box.height() }.sorted()
-                    Item(key, text, r, signature(r), g[0].style, heights[heights.size / 2].toFloat(), Style.room(shot, r, width, g[0].style.paper))
+                    val grpStyle = mergeGroupStyle(g.map { it.style }).withLargeMaskCheck(r.width(), r.height(), width, shot.height)
+                    if (!grpStyle.maskSafe) {
+                        stability.recordMaskSkipped(grpStyle.largeWhiteSuspicious)
+                        if (grpStyle.largeWhiteSuspicious) {
+                            L.i("白块自检", "拦截异常大面积纯白遮罩 ${r.toShortString()} conf=${"%.2f".format(Locale.US, grpStyle.paperConfidence)}，改为露出原文")
+                        }
+                    }
+                    Item(
+                        key = normKey,
+                        text = text,
+                        box = r,
+                        sig = signature(r),
+                        style = grpStyle,
+                        line = heights[heights.size / 2].toFloat(),
+                        room = Style.room(shot, r, width, grpStyle.paper),
+                        displayKey = displayKey,
+                        windowEpoch = captureWindowEpoch,
+                        layerId = snap.activeLayer,
+                        focusId = snap.focusedWindowId,
+                        appPkg = effectivePkg,
+                        clickability = clickability,
+                        lineBoxes = g.map { LineBox(it.box.left, it.box.top, it.box.right, it.box.bottom) },
+                        strippedIconV = strippedV
+                    ).also { n ->
+                        n.patch = shotGrid?.let { ShiftTrack.extract(it, r.left, r.top, r.right, r.bottom) }
+                    }
                 }
                 totalFixed += fixed; totalMiss += missNoBox + missLen + missSim
                 sums = live
@@ -360,61 +1313,397 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                         Rect.intersects(Rect(m.box).apply { inset(0, -(n.line * 2).toInt()) }, n.box) } }
                 val subDedup = found.size - whole.size
                 val now = last!!
-                val trackedNow = whole.filter { track(now, it) }
+                val (accDx, accDy) = accShift
+                val catchupBudget = ShiftTrack.frameBudget()
+                val trackedNow = ArrayList<Item>(whole.size)
+                for ((idx, item) in whole.withIndex()) {
+                    val cap = ShiftTrack.perBlockBudget(catchupBudget.remainingSamples, whole.size - idx, floorSamples = 6_000, ceilingSamples = 16_000)
+                    if (relocalizeLateOcr(now, item, accDx, accDy, catchupBudget.child(cap))) {
+                        item.regionId = if (area == null || area.contains(item.box.centerX(), item.box.centerY())) 1 else 0
+                        item.trackState = ShiftTrack.TrackState.VERIFIED
+                        item.predictedFrames = 0
+                        trackedNow.add(item)
+                    }
+                }
+                if (catchupBudget.exhausted) L.i("跟踪", "扫描#$id 延迟回定位预算触顶，lag=$lag，块=${whole.size}，抽样=${catchupBudget.usedSamples}点")
                 val dropMoved = whole.size - trackedNow.size
-                // 已译区域锁定：只有新段落明显更完整（多 40% 以上文字）才替换；
-                // 且新旧原文必须是同一段文字，否则视为漂移到别的行的错行旧块，不再锁死新段。
+                // 继承方向状态机（完成截断规则补全）：
+                // 区分 normKey 与块/遮罩身份，严禁覆盖可点击/未知可点击元素，严禁拉伸旧遮罩或按英文比例切中文，
+                // 大位移/suspectDrift 关闭包含率兜底，重翻占位仅限确认 OCR 抖动。
                 val lockSamples = ArrayList<String>(3)
                 val staleBlocks = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Item, Boolean>())
                 val staleSegs = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Item, Boolean>())
+                val transitionPending = ArrayList<Item>()
                 var deferStale = 0
-                fun sameAs(old: Item, n: Item): Boolean {
-                    if (!isSameSourceText(old.text, n.text)) return false
-                    // 大位移后疑似漂移的旧块：只有原文完全一致才继续锁定
-                    if (old.suspectDrift && normSource(old.text) != normSource(n.text)) return false
-                    return true
-                }
+                val shiftMag = maxOf(abs(accDx), abs(accDy), abs(shift), abs(shiftX))
+
                 val accepted = trackedNow.filter { n ->
-                    val blockers = items.filter { Rect.intersects(it.box, n.box) && translator.cache.containsKey(it.key) }
-                    val stale = blockers.filter { !sameAs(it, n) }
-                    val sameLocks = blockers.filter { sameAs(it, n) }
-                    if (stale.isNotEmpty()) {
-                        if (lag > 0) {
-                            // 刚停稳的滞后帧：先不替换，等下一帧清晰扫描确认，避免滑动余震期误删
-                            deferStale++
-                            if (lockSamples.size < 3) lockSamples.add("${n.box.toShortString()} 新=${L.preview(n.text, 30)} 错行旧块待确认=${L.preview(stale[0].text, 30)}")
-                            return@filter false
+                    val nId = n.toIdentity(translator.cache.containsKey(n.displayKey)).copy(sessionId = captureSessionId)
+                    val blockers = items.filter {
+                        Rect.intersects(it.box, n.box) &&
+                            translator.cache.containsKey(it.displayKey) &&
+                            !(lag == 0 && it.trackState == ShiftTrack.TrackState.PREDICTED)
+                    }
+                    if (blockers.isEmpty()) return@filter true
+                    var blocked = false
+                    val scanUptimeMs = SystemClock.uptimeMillis()
+                    for (old in blockers) {
+                        totalLockChecks++
+                        val oldId = old.toIdentity(true).copy(sessionId = captureSessionId)
+                        val regionDiff = StabilizePolicy.computeRegionDiff(lastCommittedGrid, shotGrid, old.anchorBox)
+                        val fastDynamicExit = scrolling || lag > 0 ||
+                            regionDiff >= StabilizePolicy.REGION_DIFF_CHANGED_THRESHOLD ||
+                            old.windowEpoch != captureWindowEpoch ||
+                            old.layerId != snap.activeLayer ||
+                            old.focusId != snap.focusedWindowId
+
+                        // 1. 静止基准框死区：相对已提交 anchorBox 判断，同步锁 Y/高/宽/行高，防止 1-2px 累积漂移与整屏重排
+                        val sameTextOrOcrJitter = (old.key == n.key) || CacheKeys.isSafeFuzzyMatch(
+                            n.text, old.text,
+                            candidateStrippedIconV = n.strippedIconV,
+                            existingStrippedIconV = old.strippedIconV
+                        )
+                        if (!fastDynamicExit && sameTextOrOcrJitter &&
+                            StabilizePolicy.isWithinAnchorDeadzone(old.anchorBox, old.anchorLine, nId.box, n.line)
+                        ) {
+                            old.miss = 0
+                            old.holdSinceMs = 0L
+                            confirmTracker.reset(old.blockId)
+                            stability.recordDeadzoneSuppressed(n.box.top - old.anchorBox.top)
+                            stability.recordTrackedKept()
+                            blocked = true
+                            continue
                         }
-                        // 同位仍有同源旧块时，沿用原“明显更完整才替换”规则
-                        val okStale = sameLocks.all { n.key.length > it.key.length * 1.4 }
-                        if (okStale) { staleBlocks.addAll(stale); staleSegs.add(n) }
-                        return@filter okStale
+
+                        val siblings = trackedNow.filter { s ->
+                            InheritancePolicy.containmentRatio(LineBox(s.box.left, s.box.top, s.box.right, s.box.bottom), oldId.box) >= InheritancePolicy.CONTAINMENT_THRESHOLD
+                        }.map { it.toIdentity(translator.cache.containsKey(it.displayKey)).copy(sessionId = captureSessionId) }
+                        val newAreaHasClickable = n.clickability == InheritancePolicy.Clickability.CLICKABLE ||
+                            snap.nodeMetas.any { m ->
+                                (m.clickable || m.focusable || m.buttonSemantic) &&
+                                    InheritancePolicy.containmentRatio(m.box, nId.box) >= 0.5f &&
+                                    InheritancePolicy.containmentRatio(m.box, oldId.box) < 0.5f
+                            }
+
+                        // 2. 静止期单帧数字冲突保护：底图未变时要求双门限确认，避免 83.6万/亿/836亿 来回漂移
+                        if (!fastDynamicExit && !newAreaHasClickable && NumberSafety.hasNumberConflict(old.text, n.text)) {
+                            val confirmed = confirmTracker.observe(
+                                incumbentBlockId = old.blockId,
+                                candidateSig = "num:${n.key}",
+                                nowUptimeMs = scanUptimeMs,
+                                minCount = StabilizePolicy.NUMBER_CONFIRM_MIN_COUNT,
+                                minElapsedMs = StabilizePolicy.NUMBER_CONFIRM_MIN_MS
+                            )
+                            if (!confirmed) {
+                                old.miss = 0
+                                old.holdSinceMs = 0L
+                                stability.recordNumConflictDeferred()
+                                blocked = true
+                                continue
+                            }
+                        }
+
+                        val decision = InheritancePolicy.evaluate(
+                            oldBlock = oldId,
+                            newBlock = nId,
+                            siblingsInsideOld = siblings,
+                            displacementVerified = true,
+                            shiftMagnitudePx = shiftMag,
+                            newAreaHasClickable = newAreaHasClickable
+                        )
+                        val newInOld = InheritancePolicy.containmentRatio(nId.box, oldId.box)
+                        val oldInNew = InheritancePolicy.containmentRatio(oldId.box, nId.box)
+                        val isTopologyChange = (newInOld >= InheritancePolicy.CONTAINMENT_THRESHOLD || oldInNew >= InheritancePolicy.CONTAINMENT_THRESHOLD) && !sameTextOrOcrJitter
+
+                        when (decision.action) {
+                            InheritancePolicy.Action.KEEP_OLD_SAME_TEXT,
+                            InheritancePolicy.Action.HOLD_OLD_BLOCK_NEW -> {
+                                old.miss = 0
+                                old.holdSinceMs = 0L
+                                stability.recordTrackedKept()
+                                blocked = true
+                                if (lockSamples.size < 3) lockSamples.add("${n.box.toShortString()} 新=${L.preview(n.text, 24)} ${decision.reason} 旧=${L.preview(old.text, 24)}")
+                            }
+                            InheritancePolicy.Action.REANCHOR_OLD_TO_NEW_POS -> {
+                                if (!fastDynamicExit) {
+                                    val posOk = confirmTracker.observe(
+                                        incumbentBlockId = old.blockId,
+                                        candidateSig = "pos:${n.box.left},${n.box.top},${n.box.width()},${n.box.height()}",
+                                        nowUptimeMs = scanUptimeMs,
+                                        minCount = StabilizePolicy.POS_CONFIRM_MIN_COUNT,
+                                        minElapsedMs = StabilizePolicy.POS_CONFIRM_MIN_MS
+                                    )
+                                    if (!posOk) {
+                                        old.miss = 0
+                                        old.holdSinceMs = 0L
+                                        stability.recordDeadzoneSuppressed(n.box.top - old.anchorBox.top)
+                                        blocked = true
+                                        continue
+                                    }
+                                }
+                                old.box.set(n.box)
+                                old.lineBoxes = n.lineBoxes // adopt fresh per-line coords
+                                old.anchorBox = LineBox(n.box.left, n.box.top, n.box.right, n.box.bottom)
+                                old.anchorLine = n.line
+                                old.miss = 0
+                                old.holdSinceMs = 0L
+                                old.suspectDrift = false
+                                stability.recordTrackedKept()
+                                blocked = true
+                            }
+                            InheritancePolicy.Action.ALLOW_NEW_DO_NOT_COVER -> {
+                                // 可点击块留快出口，不压按钮；不可点击且静止期的未知碎片拆合走双门限拓扑黏性
+                                if (!fastDynamicExit && !newAreaHasClickable && n.clickability != InheritancePolicy.Clickability.CLICKABLE && isTopologyChange) {
+                                    val topoOk = confirmTracker.observe(
+                                        incumbentBlockId = old.blockId,
+                                        candidateSig = "topo:${n.key}",
+                                        nowUptimeMs = scanUptimeMs,
+                                        minCount = StabilizePolicy.TOPOLOGY_CONFIRM_MIN_COUNT,
+                                        minElapsedMs = StabilizePolicy.TOPOLOGY_CONFIRM_MIN_MS
+                                    )
+                                    if (!topoOk) {
+                                        old.miss = 0
+                                        old.holdSinceMs = 0L
+                                        stability.recordTopologySuppressed()
+                                        blocked = true
+                                        continue
+                                    }
+                                    stability.recordTopologySwitch()
+                                }
+                                staleBlocks.add(old)
+                                staleSegs.add(n)
+                            }
+                            InheritancePolicy.Action.TRANSITION_KEEP_OLD_BOX_EXPOSE_NEW_AREA -> {
+                                // 新 ⊇ 旧：静止期走双门限防拆合弹跳；绝不把整句译文贴到半句碎片
+                                if (!fastDynamicExit && !newAreaHasClickable) {
+                                    val topoOk = confirmTracker.observe(
+                                        incumbentBlockId = old.blockId,
+                                        candidateSig = "merge:${n.key}",
+                                        nowUptimeMs = scanUptimeMs,
+                                        minCount = StabilizePolicy.TOPOLOGY_CONFIRM_MIN_COUNT,
+                                        minElapsedMs = StabilizePolicy.TOPOLOGY_CONFIRM_MIN_MS
+                                    )
+                                    if (!topoOk) {
+                                        old.miss = 0
+                                        old.holdSinceMs = 0L
+                                        stability.recordTopologySuppressed()
+                                        blocked = true
+                                        continue
+                                    }
+                                    stability.recordTopologySwitch()
+                                }
+                                if (translator.cache.containsKey(n.displayKey)) {
+                                    staleBlocks.add(old)
+                                    staleSegs.add(n)
+                                } else {
+                                    transitionPending.add(n)
+                                    blocked = true
+                                }
+                            }
+                            InheritancePolicy.Action.CLEAR_OLD_AND_ACCEPT_NEW -> {
+                                if (!fastDynamicExit && !newAreaHasClickable && isTopologyChange) {
+                                    val topoOk = confirmTracker.observe(
+                                        incumbentBlockId = old.blockId,
+                                        candidateSig = "clear:${n.key}",
+                                        nowUptimeMs = scanUptimeMs,
+                                        minCount = StabilizePolicy.TOPOLOGY_CONFIRM_MIN_COUNT,
+                                        minElapsedMs = StabilizePolicy.TOPOLOGY_CONFIRM_MIN_MS
+                                    )
+                                    if (!topoOk) {
+                                        old.miss = 0
+                                        old.holdSinceMs = 0L
+                                        stability.recordTopologySuppressed()
+                                        blocked = true
+                                        continue
+                                    }
+                                    stability.recordTopologySwitch()
+                                }
+                                if (lag > 0 && InheritancePolicy.shouldKeepOldMaskDuringRetranslate(old.text, n.text)) {
+                                    deferStale++
+                                    blocked = true
+                                } else {
+                                    staleBlocks.add(old)
+                                    staleSegs.add(n)
+                                }
+                            }
+                            InheritancePolicy.Action.NO_INHERITANCE -> {
+                                // 独立放行，不继承
+                            }
+                        }
                     }
-                    val ok = sameLocks.all { n.key.length > it.key.length * 1.4 }
-                    if (!ok && lockSamples.size < 3) {
-                        val old = sameLocks.firstOrNull { n.key.length <= it.key.length * 1.4 }
-                        lockSamples.add("${n.box.toShortString()} 新=${L.preview(n.text, 30)} 被已译旧块锁住=${old?.let { L.preview(it.text, 30) } ?: "?"}")
-                    }
-                    ok
+                    !blocked
                 }
                 val dropLocked = trackedNow.size - accepted.size
-                // 错行替换已在停稳清晰帧直接完成，不再走二次确认
-                val replacing = accepted.filter { n -> n !in staleSegs && items.any { translator.cache.containsKey(it.key) && Rect.intersects(it.box, n.box) } }
+                val replacing = accepted.filter { n -> n !in staleSegs && items.any { translator.cache.containsKey(it.displayKey) && Rect.intersects(it.box, n.box) } }
                 val waiting = replacing.filter { it.key !in unconfirmed }
                 unconfirmed = replacing.map { it.key }.toSet()
                 if (waiting.isNotEmpty()) { L.i("确认帧", "扫描#$id ${waiting.size} 段待复核"); schedule() }
-                val ready = accepted.filter { it !in waiting }.filter { n -> translator.cache.containsKey(n.key) ||
-                    items.none { translator.cache.containsKey(it.key) && Rect.intersects(it.box, n.box) } }
-                val staleReady = accepted.filter { it in staleSegs }
-                val staleRemoved = items.count { it in staleBlocks }
-                items = items.filter { old -> old !in staleBlocks && staleReady.none { Rect.intersects(it.box, old.box) } && ready.none { Rect.intersects(it.box, old.box) } } + ready.filter { r -> staleReady.none { Rect.intersects(it.box, r.box) } } + staleReady
-                // 停稳清晰帧上与新段同源的疑似漂移块，说明仍在原位，解除漂移标记
-                if (lag == 0) for (n in trackedNow) for (old in items) if (old.suspectDrift && Rect.intersects(old.box, n.box) && isSameSourceText(old.text, n.text)) old.suspectDrift = false
+                // 重翻占位策略：仅在确认 OCR 抖动时才保留旧遮罩占位；语义可能变化或不确定时直接撤掉旧遮罩露出原文
+                val ready = accepted.filter { it !in waiting }.filter { n ->
+                    translator.cache.containsKey(n.displayKey) ||
+                        items.none { old ->
+                            translator.cache.containsKey(old.displayKey) &&
+                                Rect.intersects(old.box, n.box) &&
+                                InheritancePolicy.shouldKeepOldMaskDuringRetranslate(old.text, n.text)
+                        }
+                }
+                // 104 P1-3：改替换路径保留旧块——新块还没译出且旧块已上屏锁定时，旧块不撤，
+                // 新块先不进 items（翻译请求照发），译出后再替换；保留有 1500ms 硬上限，窗口变了不保留。
+                val nowRetainMs = SystemClock.uptimeMillis()
+                var retainedOld = 0
+                var retainedExpired = 0
+                fun shouldRetainOld(old: Item, newBlocks: List<Item>): Boolean {
+                    if (!translator.cache.containsKey(old.displayKey) || translator.isPartial(old.displayKey)) return false
+                    // 1500ms hard cap checked first: no exit path may extend retention.
+                    retainedOldSince[old.blockId]?.let { since0 ->
+                        if (RetainPolicy.expired(since0, nowRetainMs)) {
+                            retainedExpired++
+                            retainedExit("expired_1500ms", old.blockId, nowRetainMs)
+                            return false
+                        }
+                    }
+                    if (!RetainPolicy.clickabilityAllows(old.clickability)) {
+                        retainedExit(if (old.clickability == InheritancePolicy.Clickability.CLICKABLE) "clickable" else "unknown_clickable", old.blockId, nowRetainMs); return false
+                    }
+                    if (old.trackState == ShiftTrack.TrackState.PREDICTED) { retainedExit("predicted", old.blockId, nowRetainMs); return false }
+                    if (old.windowEpoch != captureWindowEpoch) { retainedExit("window", old.blockId, nowRetainMs); return false }
+                    if (old.layerId != snap.activeLayer) { retainedExit("layer", old.blockId, nowRetainMs); return false }
+                    if (old.focusId != snap.focusedWindowId) { retainedExit("focus", old.blockId, nowRetainMs); return false }
+                    val overlapping = newBlocks.filter { Rect.intersects(it.box, old.box) }
+                    if (overlapping.isEmpty()) { retainedExit("gone", old.blockId, nowRetainMs); return false }
+                    if (overlapping.any { !RetainPolicy.clickabilityAllows(it.clickability) }) {
+                        retainedExit(if (overlapping.any { it.clickability == InheritancePolicy.Clickability.CLICKABLE }) "new_clickable" else "new_unknown_clickable", old.blockId, nowRetainMs); return false
+                    }
+                    if (overlapping.any { it.trackState == ShiftTrack.TrackState.PREDICTED }) { retainedExit("new_predicted", old.blockId, nowRetainMs); return false }
+                    if (overlapping.all { translator.cache.containsKey(it.displayKey) && !translator.isPartial(it.displayKey) }) {
+                        retainedExit("translated", old.blockId, nowRetainMs)
+                        return false
+                    }
+                    if (lag == 0 && overlapping.none { isSameOrCoveringSource(old.text, it.text, old.suspectDrift) }) {
+                        retainedExit("content_changed", old.blockId, nowRetainMs)
+                        return false
+                    }
+                    val since = retainedOldSince.getOrPut(old.blockId) { nowRetainMs }
+                    retainedOld++
+                    retainedPendingNew[old.blockId] = overlapping.map { it.key }
+                    // Hard-cap wake even without new frames/scans. If a scan is busy at expiry,
+                    // keep retrying every 100ms until it runs — never abandon the 1500ms cap.
+                    if (since == nowRetainMs) {
+                        val blockId = old.blockId
+                        lateinit var tick: Runnable
+                        tick = Runnable {
+                            val since0 = retainedOldSince[blockId]
+                            when (RetainPolicy.timerAction(closed, since0 != null, busy,
+                                since0 ?: 0L, SystemClock.uptimeMillis())) {
+                                RetainPolicy.TimerAction.STOP -> Unit
+                                RetainPolicy.TimerAction.RETRY_BUSY -> io.postDelayed(tick, 100L)
+                                RetainPolicy.TimerAction.SCAN -> scan()
+                                RetainPolicy.TimerAction.FORCE_EXIT -> {
+                                    // Busy or not: drop the retained old block now, publish,
+                                    // then scan when free so deferred new blocks can enter.
+                                    items = items.filter { it.blockId != blockId }
+                                    retainedExit("expired_1500ms", blockId, SystemClock.uptimeMillis())
+                                    publish()
+                                    if (busy) io.postDelayed({ if (!closed && !busy) scan() }, 100L) else scan()
+                                }
+                            }
+                        }
+                        io.postDelayed(tick, 1550L)
+                    }
+                    return true
+                }
+                val staleReadyAll = accepted.filter { it in staleSegs }
+                val candidateNew = ready + staleReadyAll
+                val retainedOldBlocks = items.filter { old ->
+                    (old in staleBlocks || candidateNew.any { Rect.intersects(it.box, old.box) }) &&
+                        shouldRetainOld(old, candidateNew)
+                }
+                val retainedSet = retainedOldBlocks.toSet()
+                // 被保留旧块挡住的未译新块本轮不进 items，避免与旧块叠画；译出后下轮替换
+                // Overlap connected component: defer every new block touching a retained old
+                // block (translated or not), expanded transitively, so partial new
+                // translations never overdraw the retained old block.
+                val deferredSet = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Item, Boolean>())
+                var grew = true
+                while (grew) {
+                    grew = false
+                    for (n in candidateNew) {
+                        if (n in deferredSet) continue
+                        if (retainedOldBlocks.any { Rect.intersects(it.box, n.box) } ||
+                            deferredSet.any { Rect.intersects(it.box, n.box) }) {
+                            deferredSet.add(n); grew = true
+                        }
+                    }
+                }
+                val deferredNew = candidateNew.filter { it in deferredSet }
+                val readyFinal = ready.filter { it !in deferredNew }
+                val staleReady = staleReadyAll.filter { it !in deferredNew }
+                val staleRemoved = items.count { it in staleBlocks && it !in retainedSet }
+                // 每块替换次数：新块真正替换旧块时计数
+                for (n in readyFinal + staleReady) {
+                    if (items.any { old -> old !in retainedSet && Rect.intersects(old.box, n.box) && translator.cache.containsKey(old.displayKey) }) {
+                        n.replaceCount = stability.recordBlockReplace(n.key)
+                    }
+                }
+                items = items.filter { old -> old in retainedSet || (old !in staleBlocks && staleReady.none { Rect.intersects(it.box, old.box) } && readyFinal.none { Rect.intersects(it.box, old.box) }) } + readyFinal.filter { r -> staleReady.none { Rect.intersects(it.box, r.box) } } + staleReady
+                run {
+                    val liveIds = items.map { it.blockId }.toSet()
+                    for (deadId in retainedOldSince.keys.filter { it !in liveIds }) {
+                        retainedExit("gone", deadId, SystemClock.uptimeMillis())
+                    }
+                    retainedPendingNew.keys.retainAll(liveIds)
+                }
+                // 仅将原始精确已译块写入会话内 fuzzy 索引（绝不写入 fuzzy 别名，杜绝 A≈B, B≈C 链式传递）
+                for (it in items) {
+                    if (!it.isFuzzyAlias && translator.cache.containsKey(it.key)) {
+                        sessionFuzzy.putOriginal(
+                            SessionFuzzyIndex.Entry(
+                                blockId = it.blockId,
+                                normKey = it.key,
+                                rawText = it.text,
+                                box = LineBox(it.box.left, it.box.top, it.box.right, it.box.bottom),
+                                windowEpoch = it.windowEpoch,
+                                sessionId = captureSessionId,
+                                textVersion = it.textVersion
+                            )
+                        )
+                    }
+                }
+                if (lag == 0) for (n in trackedNow) for (old in items) if (old.suspectDrift && Rect.intersects(old.box, n.box) && CacheKeys.losslessNormKey(old.text) == CacheKeys.losslessNormKey(n.text)) old.suspectDrift = false
                 if (deferStale > 0) schedule()
-                translator.request((accepted + items).associate { it.key to it.text }, id)
+                // 仅对未命中 fuzzy 别名的精确 normKey 发起翻译请求（模糊匹配不进单飞锁）
+                val toTranslate = LinkedHashMap<String, String>()
+                for (it in (accepted + transitionPending + items)) {
+                    if (!it.isFuzzyAlias && (!translator.cache.containsKey(it.displayKey) || translator.isPartial(it.displayKey))) {
+                        // partial parents re-enter queue; sentence give-up/cooldown gates inside Translator
+                        toTranslate[it.key] = it.text
+                    }
+                }
+                if (backoff.settled) stability.recordSettledScan()
+                // 提交变更只算已译上屏的新段；未译段反复被采用不算变更，否则静止永不达成
+                val committedChanges = readyFinal.size + staleReady.size // 103-comparable count
+                val committedTranslated = (readyFinal + staleReady).count { translator.cache.containsKey(it.displayKey) && !translator.isPartial(it.displayKey) }
+                if (committedChanges > 0) {
+                    repeat(committedChanges) { stability.recordActualReplace() }
+                    lastCommittedGrid = shotGrid
+                } else if (lastCommittedGrid == null) {
+                    lastCommittedGrid = shotGrid
+                }
+                if (toTranslate.isNotEmpty()) stability.recordEnqueuedNew(toTranslate.size)
+                val pendingUntranslated = retainedPendingNew.values.flatten().any { k -> !translator.cache.containsKey(k) && !translator.isGiveUp(k) }
+                val hasUntranslatedAfter = pendingUntranslated ||
+                    items.any { (!translator.cache.containsKey(it.displayKey) || translator.isPartial(it.displayKey)) && !translator.isGiveUp(it.key) && !translator.isGiveUp(it.displayKey) }
+                backoff.onScanFinished(
+                    committedChanges > 0 || staleRemoved > 0, hasUntranslatedAfter, committedTranslated,
+                    deferredCount = deferredNew.size + retainedOld,
+                    hasPartial = items.any { translator.isPartial(it.displayKey) }
+                )
+                confirmTracker.pruneStale(SystemClock.uptimeMillis())
+                translator.request(toTranslate, id, effectivePkg, isSensitiveCtx)
                 val sampleNote = buildString {
                     if (garbledSamples.isNotEmpty()) append(" 乱码样本=${garbledSamples.joinToString("; ")}")
                     if (splitSamples.isNotEmpty()) append(" 断行样本=${splitSamples.joinToString("; ")}")
+                    if (inlineSplitLogs.isNotEmpty()) append(" 横切样本=${inlineSplitLogs.joinToString("; ")}")
                 }
                 L.i("识别", "#$id OCR=${ocrMs}ms(总${totalMs}ms,滞后${lag}帧) 原始=${result.textBlocks.size}块/${rawLines}行 过滤[乱码=$dropGarbled,贴边=$dropEdge,滚边=$dropArea,过小=$dropTiny,少字=$dropNoAlpha,遮挡=$dropOccluded] 去前缀=$trimLead 低对比=$lowContrast -> ${rows.size}行合${groups.size}段(断行:行距=$splitGap/字号=$splitSize/样式=$splitStyle/缩进=$splitIndent)$sampleNote")
                 val pkgTag = snap.pkg ?: if (snap.rootNull) "空根" else "未知"
@@ -427,7 +1716,8 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                 val lockNote = if (allowSample && lockSamples.isNotEmpty()) { sampleUsed = true; " 锁定样本=${lockSamples.joinToString("; ")}" } else ""
                 if (sampleUsed) filterSampleAt = nowMs
                 if (dropEdge + dropArea + dropNoAlpha > 0) L.i("识别", "#$id 过滤明细：贴边=$dropEdge 滚边=$dropArea 少字=$dropNoAlpha$filterNote")
-                L.i("锁定", "扫描#$id 采用新段 ${ready.size}，等待替换 ${accepted.size - ready.size}，子串去重 $subDedup，滞后失跟 $dropMoved，锁定拦截 $dropLocked，错行解锁=${staleRemoved}(采纳${staleReady.size})，错行待确认=${deferStale}，现有 ${items.size}$lockNote")
+                if (!backoff.settled) stability.recordNotSettled(backoff.whyNotSettled(hasUntranslatedAfter, committedChanges > 0))
+                L.i("锁定", "扫描#$id 采用新段 ${readyFinal.size}，等待替换 ${accepted.size - readyFinal.size}，子串去重 $subDedup，滞后失跟 $dropMoved，锁定拦截 $dropLocked，错行解锁=${staleRemoved}(采纳${staleReady.size})，错行待确认=${deferStale}，保留旧块=$retainedOld(过期$retainedExpired/待译新块=${retainedPendingNew.values.sumOf { it.size }}/退出=${retainedExitSummary()}) 已译提交=$committedTranslated 放弃=${translator.giveUpCount()} 静止=${backoff.settled}(${backoff.whyNotSettled(hasUntranslatedAfter, committedChanges > 0)})，现有 ${items.size}$lockNote")
                 // 取色 / 粗细 / 右借位：异常时或每 5 秒抽样一次
                 if (found.isNotEmpty()) {
                     val odd = found.filter { it.style.lowContrast || it.style.bold || it.room < 12 }
@@ -441,7 +1731,7 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                 publish()
             }
             .addOnFailureListener({ io.post(it) }) { L.e("识别失败", "扫描#$id", it) }
-            .addOnCompleteListener({ io.post(it) }) { busy = false; shot.recycle(); if (at != seq) schedule() }
+            .addOnCompleteListener({ io.post(it) }) { busy = false; if (pendingShotRecycle) { shotBuf?.let { if (!it.isRecycled) it.recycle() }; shotBuf = null; shotCanvas = null; pendingShotRecycle = false }; if (settlePending || at != seq || backoff.wakePending) schedule() }
         } }
     }
 
@@ -524,12 +1814,12 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
     private var small = 0f
     private var large = 0f
     /** 按原文行高分两级；变化超过 8% 才更新，避免字号跳动。大标题保留自身大小。 */
-    private fun tiers(lines: List<Float>): (Float) -> Float {
-        // 已建立档位后，只剩 1~3 行的过渡帧（弹输入法、切页）不更新档位，避免冲乱大小两级字号
-        val frozen = lines.isNotEmpty() && small > 0f && lines.size < 4
+    private fun tiers(lines: List<Float>, freezeForSettled: Boolean = false): (Float) -> Float {
+        // 已建立档位后，静止 settled 期间或只剩 1~3 行的过渡帧不更新档位，避免局部 2px 抖动引发整屏重排
+        val frozen = lines.isNotEmpty() && small > 0f && (freezeForSettled || lines.size < 4)
         if (frozen && System.currentTimeMillis() - tierFrozenLoggedAt > 3000) {
             tierFrozenLoggedAt = System.currentTimeMillis()
-            L.i("字号档", "少样本冻结：本帧行高 ${lines.size} 个(<4)，保持 小档 ${"%.1f".format(Locale.US, small)} 大档 ${"%.1f".format(Locale.US, large)}")
+            L.i("字号档", "${if (freezeForSettled) "静止冻结" else "少样本冻结"}：本帧行高 ${lines.size} 个，保持 小档 ${"%.1f".format(Locale.US, small)} 大档 ${"%.1f".format(Locale.US, large)}")
         }
         if (lines.isNotEmpty() && !frozen) {
             val v = lines.sorted()
@@ -581,12 +1871,34 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
         cols = b.width / 4 + 1
         if (sums.size != cols * b.height) sums = IntArray(cols * b.height)
         val row = IntArray(b.width)
+        val useW = minOf(b.width, if (width > 0) width else b.width)
+        val gw = maxOf(1, (useW + ShiftTrack.STEP - 1) / ShiftTrack.STEP)
+        val gh = maxOf(1, (b.height + ShiftTrack.STEP - 1) / ShiftTrack.STEP)
+        val old = grid
+        val gv = if (old != null && old.w == gw && old.h == gh) old.v else IntArray(gw * gh)
         for (y in 0 until b.height) {
             b.getPixels(row, 0, b.width, 0, y, b.width, 1)
             var s = 0; var k = y * cols
             sums[k] = 0
             for (x in 0 until b.width - 3 step 4) { s += (row[x] shr 8) and 255; sums[++k] = s }
+            if (y % ShiftTrack.STEP == 0) {
+                val gy = y / ShiftTrack.STEP
+                if (gy < gh) {
+                    val base = gy * gw
+                    var gx = 0; var x = 0
+                    while (gx < gw) { gv[base + gx] = (row[x] shr 8) and 255; gx++; x += ShiftTrack.STEP }
+                }
+            }
         }
+        grid = ShiftTrack.Grid(gw, gh, gv)
+    }
+
+    /** 比较前后两帧的整列亮度，估计整屏横向位移。只作为文字块横向搜索的提示，单块是否横移仍由二维样本决定。 */
+    private fun estimateShiftX() {
+        val g = grid ?: return
+        val now = ShiftTrack.columnProfile(g)
+        shiftX = if (colProfile.size == now.size) ShiftTrack.estimateProfileShift(colProfile, now, 600) else 0
+        colProfile = now
     }
     /** 比较前后两帧的整行亮度，估计整屏纵向位移。只用已发生的画面，不做预测。 */
     private fun estimateShift(h: Int) {
@@ -603,23 +1915,134 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
         }
         profile = now
     }
-    private fun rowSum(r: Rect, y: Int) = sums[y * cols + r.right / 4] - sums[y * cols + r.left / 4]
+    private fun rowSum(r: Rect, y: Int): Int {
+        // 横向滑出屏幕时 left 可能为负、right 可能超出，夹紧下标避免越界
+        val hi = cols - 1
+        val a = (r.left / 4).coerceIn(0, hi)
+        val b = (r.right / 4).coerceIn(0, hi)
+        return sums[y * cols + b] - sums[y * cols + a]
+    }
     private fun signature(r: Rect) = IntArray(r.height()) { rowSum(r, r.top + it) }
 
     private fun nearlySame(n: Item): Boolean {
         val r = n.box
-        if (r.top < 0 || r.right / 4 >= cols || (r.top + n.sig.size) * cols > sums.size) return false
+        val g = grid
+        val p = n.patch
+        if (g != null && p != null && !p.flat) {
+            val s = ShiftTrack.score(g, p, r.left, r.top, 0, 0, 0.3f)
+            return s >= 0f && s <= 30f
+        }
+        if (r.top < 0 || r.bottom > (if (cols > 0) sums.size / cols else 0) || (r.top + n.sig.size) * cols > sums.size) return false
         var diff = 0L
         for (i in n.sig.indices) diff += abs(rowSum(r, r.top + i) - n.sig[i])
         return diff < n.sig.size.toLong() * ((r.width() + 3) / 4) * 8 * 3 / 2
     }
 
-    private fun track(b: Bitmap, it: Item): Boolean {
+    private fun track(b: Bitmap, it: Item, maxSearch: Int = 600, budget: ShiftTrack.SearchBudget): Boolean {
         val r = it.box
-        if (r.right > b.width) return false
-        val lo = maxOf(0, r.top - 600)
-        val hi = minOf(b.height, r.bottom + 600)
-        if (hi - lo < r.height()) return false
+        val frameW = minOf(b.width, if (width > 0) width else b.width)
+        val frameH = b.height
+        // 大部分已经滑出左右边缘：不再保留，避免遮罩停在边上
+        val visW = minOf(r.right, frameW) - maxOf(r.left, 0)
+        if (r.width() <= 0 || visW < r.width() * 0.35f) return false
+        if (r.bottom <= 0 || r.top >= frameH) return false
+        val verticalDy = trackVertical(b, it, maxSearch)
+        val g = grid
+        val p = it.patch
+        if (g == null || p == null) {
+            if (verticalDy == null) return false
+            it.moveTo(r.left, verticalDy)
+            return true
+        }
+        val m = ShiftTrack.track(g, p, r.left, r.top, r.right, r.bottom, verticalDy?.let { it - r.top }, shiftX, shift, maxSearch, frameW, frameH, budget)
+        if (!m.ok) {
+            // 二维样本没找到可靠位置时，保持原来的纵向结果，避免纵向滚动退化
+            if (verticalDy != null) {
+                if (shiftX != 0) it.suspectDrift = true
+                it.moveTo(r.left, verticalDy)
+                return true
+            }
+            return false
+        }
+        val nl = r.left + m.dx
+        val nt = r.top + m.dy
+        val visAfter = minOf(nl + r.width(), frameW) - maxOf(nl, 0)
+        if (visAfter < r.width() * 0.35f || nt + r.height() <= 0 || nt >= frameH) return false
+        it.moveTo(nl, nt)
+        return true
+    }
+
+    /**
+     * 迟到 OCR 对齐与局部验证：
+     * 先按可信累计位移 (accDx, accDy) 预对齐（固定栏也尝试原位 0,0），再做小半径局部验证（maxSearch=24），
+     * 不再做 600px 全局盲搜。
+     */
+    private fun relocalizeLateOcr(
+        b: Bitmap,
+        it: Item,
+        accDx: Int,
+        accDy: Int,
+        budget: ShiftTrack.SearchBudget
+    ): Boolean {
+        val r = it.box
+        val frameW = minOf(b.width, if (width > 0) width else b.width)
+        val frameH = b.height
+        val g = grid
+        val p = it.patch
+        if (g == null || p == null || p.flat) {
+            val nl = r.left + accDx
+            val nt = r.top + accDy
+            val visAfter = minOf(nl + r.width(), frameW) - maxOf(nl, 0)
+            if (r.width() <= 0 || visAfter < r.width() * 0.35f || nt + r.height() <= 0 || nt >= frameH) return false
+            it.moveTo(nl, nt)
+            return true
+        }
+        // 1) 原位（固定栏）或累计位移处直接验证
+        val sAcc = ShiftTrack.score(g, p, r.left, r.top, accDx, accDy)
+        if (sAcc in 0f..ShiftTrack.GOOD) {
+            val nl = r.left + accDx; val nt = r.top + accDy
+            val visAfter = minOf(nl + r.width(), frameW) - maxOf(nl, 0)
+            if (visAfter >= r.width() * 0.35f && nt + r.height() > 0 && nt < frameH) {
+                it.moveTo(nl, nt)
+                return true
+            }
+            return false
+        }
+        if (accDx != 0 || accDy != 0) {
+            val s0 = ShiftTrack.score(g, p, r.left, r.top, 0, 0, 0.2f)
+            if (s0 in 0f..ShiftTrack.GOOD) {
+                it.isFixed = true
+                return true
+            }
+        }
+        // 2) 以累计位移为原点做紧局部验证（半径 24px）
+        val baseL = r.left + accDx
+        val baseT = r.top + accDy
+        val baseR = r.right + accDx
+        val baseB = r.bottom + accDy
+        val m = ShiftTrack.track(
+            g, p, baseL, baseT, baseR, baseB,
+            verticalDy = null, hintDx = 0, hintDy = 0,
+            maxSearch = 24, frameW = frameW, frameH = frameH,
+            budget = budget, allow2D = (accDx != 0)
+        )
+        if (!m.ok) return false
+        val nl = baseL + m.dx
+        val nt = baseT + m.dy
+        val visAfter = minOf(nl + r.width(), frameW) - maxOf(nl, 0)
+        if (visAfter < r.width() * 0.35f || nt + r.height() <= 0 || nt >= frameH) return false
+        it.moveTo(nl, nt)
+        return true
+    }
+
+    /** 原来的纵向行和跟踪：返回最佳 top，找不到返回 null。不修改 box。 */
+    private fun trackVertical(b: Bitmap, it: Item, maxSearch: Int): Int? {
+        val r = it.box
+        if (it.sig.isEmpty()) return null
+        val hint = r.top + shift
+        val lo = maxOf(0, minOf(r.top, hint) - maxSearch)
+        val hi = minOf(b.height, maxOf(r.bottom, hint + it.sig.size) + maxSearch)
+        if (hi - lo < r.height()) return null
         val limit = it.sig.size * ((r.width() + 3) / 4) * 8
         var best = limit
         var bestTop = -1
@@ -631,12 +2054,10 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
             if (diff < best) { best = diff; bestTop = top }
         }
         // 先试原位置（固定栏）和整屏位移处，都不像再向两侧搜索
-        val hint = r.top + shift
         test(r.top); test(hint)
-        if (best > limit / 8) for (d in 1..600) { test(hint - d); test(hint + d) }
+        if (best > limit / 8) for (d in 1..maxSearch) { test(hint - d); test(hint + d) }
         it.error = best.toFloat() / limit
-        if (bestTop < 0) return false
-        r.offsetTo(r.left, bestTop)
-        return true
+        if (bestTop < 0) return null
+        return bestTop
     }
 }

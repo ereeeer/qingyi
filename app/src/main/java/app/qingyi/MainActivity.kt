@@ -2,6 +2,10 @@ package app.qingyi
 
 import android.Manifest
 import android.app.Activity
+import android.app.ActivityManager
+import android.net.Uri
+import android.os.Process
+import android.os.SystemClock
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.IntentFilter
@@ -17,6 +21,8 @@ import android.widget.*
 class MainActivity : Activity() {
     private lateinit var startStopBtn: Button
     private lateinit var recordToggleBtn: Button
+    private lateinit var bgWarnText: TextView
+    private lateinit var bgWarnBtn: Button
 
     private val stateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) { refreshControlUi() }
@@ -37,11 +43,22 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         refreshControlUi()
+        refreshBackgroundWarning()
     }
 
     override fun onStop() {
         super.onStop()
         runCatching { unregisterReceiver(stateReceiver) }
+    }
+
+    private fun refreshBackgroundWarning() {
+        if (!::bgWarnText.isInitialized || !::bgWarnBtn.isInitialized) return
+        val restricted = runCatching {
+            getSystemService(ActivityManager::class.java)?.isBackgroundRestricted == true
+        }.getOrDefault(false)
+        val vis = if (restricted) View.VISIBLE else View.GONE
+        bgWarnText.visibility = vis
+        bgWarnBtn.visibility = vis
     }
 
     private fun refreshControlUi() {
@@ -66,6 +83,26 @@ class MainActivity : Activity() {
         super.onCreate(b)
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(48, 200, 48, 48) }
         box.addView(TextView(this).apply { text = "1. 开启无障碍服务\n2. 开始测试，选择“单个应用”（不要选整个屏幕）" })
+        bgWarnText = TextView(this).apply {
+            text = "系统正在限制轻译的后台运行，屏幕共享可能刚开始就停止，或无法启动。请点下面的按钮，到应用信息里允许后台运行，然后再重新开始测试。"
+            setTextColor(0xFFB00020.toInt())
+            visibility = View.GONE
+        }
+        box.addView(bgWarnText)
+        bgWarnBtn = Button(this).apply {
+            text = "去设置允许后台运行"
+            visibility = View.GONE
+            setOnClickListener {
+                val opened = runCatching {
+                    startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
+                }
+                if (opened.isFailure) {
+                    opened.exceptionOrNull()?.let { L.e("设置", "打开应用信息页失败", it) }
+                    Toast.makeText(this@MainActivity, "无法打开应用设置，请手动到系统设置里允许轻译后台运行", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+        box.addView(bgWarnBtn)
         val sp = getSharedPreferences("s", MODE_PRIVATE)
         fun field(key: String, def: String, tip: String) = EditText(this).apply {
             hint = tip; setSingleLine(); setText(sp.getString(key, def)); box.addView(this) }
@@ -88,8 +125,35 @@ class MainActivity : Activity() {
         val terms = EditText(this).apply { hint = "术语表或作品背景（仅 AI 接口，最多 500 字）\n例：Owen=欧文"; minLines = 2
             filters = arrayOf(android.text.InputFilter.LengthFilter(500)); setText(sp.getString("terms", "")); box.addView(this) }
         val agree = CheckBox(this).apply { text = "同意把屏幕上识别出的文字发送给上述翻译服务"; isChecked = sp.getBoolean("agree", false); box.addView(this) }
-        box.addView(CheckBox(this).apply { text = "日志包含原文和译文（排查翻译质量用）"; isChecked = sp.getBoolean("logText", false)
-            setOnCheckedChangeListener { _, on -> sp.edit().putBoolean("logText", on).apply(); L.i("设置", "日志包含原文=$on") } })
+        box.addView(CheckBox(this).apply {
+            text = "日志包含原文和译文（测试期可选，仅存本机，不上传 Sentry）"
+            isChecked = sp.getBoolean("logText", false)
+            setOnCheckedChangeListener { _, on -> sp.edit().putBoolean("logText", on).apply(); L.i("设置", "本机日志包含原文=$on") }
+        })
+        box.addView(Button(this).apply {
+            text = "清空翻译缓存"
+            setOnClickListener {
+                val btn = this
+                btn.isEnabled = false
+                L.i("操作", "点击清空翻译缓存")
+                Thread {
+                    val cleared = runCatching {
+                        val activeCleared = Translator.shown?.clearAllCaches() ?: 0
+                        val diskCleared = TranslationCacheStore.getInstance(applicationContext).clearAll()
+                        maxOf(activeCleared, diskCleared)
+                    }
+                    runOnUiThread {
+                        btn.isEnabled = true
+                        val msg = cleared.fold(
+                            onSuccess = { "已清空本地翻译缓存（约 ${it} 条）" },
+                            onFailure = { "清空缓存失败：${it.message?.take(60) ?: "未知错误"}" }
+                        )
+                        L.i("缓存", msg)
+                        Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                    }
+                }.start()
+            }
+        })
         box.addView(Button(this).apply { text = "导出本次日志"
             setOnClickListener {
                 val btn = this
@@ -194,10 +258,25 @@ class MainActivity : Activity() {
         box.addView(recordToggleBtn)
         setContentView(ScrollView(this).apply { addView(box) })
         refreshControlUi()
+        refreshBackgroundWarning()
     }
     override fun onActivityResult(req: Int, res: Int, data: Intent?) {
-        if (res == RESULT_OK && data != null)
-            startForegroundService(Intent(this, CaptureService::class.java).putExtra("code", res).putExtra("data", data))
-        else L.i("采集", "屏幕共享未授权 req=$req res=$res data=${data != null}")
+        if (req == 1 && res == RESULT_OK && data != null) {
+            val launchId = SystemClock.elapsedRealtimeNanos().let { if (it > 0L) it else 1L }
+            val launchAtMs = SystemClock.elapsedRealtime()
+            try {
+                startForegroundService(
+                    Intent(this, CaptureService::class.java)
+                        .putExtra("code", res)
+                        .putExtra("data", data)
+                        .putExtra("launchId", launchId)
+                        .putExtra("launchAtMs", launchAtMs)
+                        .putExtra("originPid", Process.myPid())
+                )
+            } catch (e: Exception) {
+                L.e("采集", "启动屏幕采集服务失败 ${e.javaClass.simpleName}: ${e.message}", e)
+                Toast.makeText(this, "无法启动屏幕采集服务，请确认系统允许轻译后台运行后，重新点击开始测试", Toast.LENGTH_LONG).show()
+            }
+        } else L.i("采集", "屏幕共享未授权 req=$req res=$res data=${data != null}")
     }
 }

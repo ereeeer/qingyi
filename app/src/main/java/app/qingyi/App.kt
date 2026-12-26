@@ -8,6 +8,7 @@ import android.content.res.Configuration
 import android.os.*
 import android.provider.MediaStore
 import android.util.Log
+import io.sentry.android.core.SentryAndroid
 import java.io.BufferedWriter
 import java.io.File
 import java.io.FileOutputStream
@@ -24,10 +25,45 @@ class App : Application() {
     override fun onCreate() {
         super.onCreate()
         L.init(this)
+        initSentry()
+        TranslationCacheStore.executeBackground {
+            runCatching {
+                val mgr = TranslationCacheStore.getInstance(this)
+                val (rows, dbBytes) = mgr.diskStats()
+                val fileBytes = getDatabasePath("translation_cache.db")?.takeIf { it.exists() }?.length() ?: 0L
+                L.i("缓存", "启动检查 translation_cache.db：现有行数=$rows 估算字节=${dbBytes}B 文件大小=${fileBytes}B")
+            }
+        }
         val old = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { t, e ->
             L.crash(t, e)
             old?.uncaughtException(t, e)
+        }
+    }
+
+    private fun initSentry() {
+        val dsn = BuildConfig.SENTRY_DSN.trim()
+        if (dsn.isEmpty()) return
+        runCatching {
+            SentryAndroid.init(this) { options ->
+                options.dsn = dsn
+                options.isAttachScreenshot = true
+                options.isSendDefaultPii = false
+                options.isAttachViewHierarchy = false
+                options.sessionReplay.sessionSampleRate = 0.0
+                options.sessionReplay.onErrorSampleRate = 0.0
+                options.tracesSampleRate = 0.1
+                options.release = "${BuildConfig.APPLICATION_ID}@${BuildConfig.VERSION_NAME}+${BuildConfig.VERSION_CODE}"
+                options.dist = BuildConfig.VERSION_CODE.toString()
+                options.environment = if (BuildConfig.DEBUG) "debug" else "release"
+                options.isEnableAutoSessionTracking = true
+                options.setBeforeSend { event, _ -> SentryPrivacy.scrubEvent(event) }
+                options.setBeforeBreadcrumb { breadcrumb, _ -> SentryPrivacy.scrubBreadcrumb(breadcrumb) }
+                options.logs.isEnabled = false
+                options.logs.setBeforeSend { null }
+            }
+        }.onFailure { e ->
+            L.e("Sentry", "初始化失败（已安全忽略）", e)
         }
     }
 
@@ -41,6 +77,7 @@ class App : Application() {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
+        if (!CaptureService.running) Frames.clear()
         L.i("内存", "回收通知 level=$level(${L.trimName(level)})；${L.health()}")
     }
 
@@ -75,7 +112,11 @@ object L {
     @Volatile private var peakPss = 0; @Volatile private var peakGfx = 0
     @Volatile private var peakTemp = 0; @Volatile private var peakThermal = 0
     @Volatile private var startPct = -1; @Volatile private var lastPct = -1
-    val withText get() = app.getSharedPreferences("s", 0).getBoolean("logText", false)
+    internal var debugBuildProvider: () -> Boolean = { BuildConfig.DEBUG }
+    /** 测试期允许本机手动开启原文日志（默认关闭；与 Sentry 白名单脱敏完全解耦，绝不影响 Sentry 上报）。 */
+    internal var localLogToggleUnlockedProvider: () -> Boolean = { true }
+    internal var logTextPrefProvider: () -> Boolean = { app.getSharedPreferences("s", 0).getBoolean("logText", false) }
+    val withText: Boolean get() = if (debugBuildProvider() || localLogToggleUnlockedProvider()) logTextPrefProvider() else false
 
     fun init(c: Context) {
         app = c.applicationContext

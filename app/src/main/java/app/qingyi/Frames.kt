@@ -24,4 +24,12 @@ object Frames {
         if (f.bitmap !== shown) { previous = shown; shown = f.bitmap }
         return f
     }
+    /** 会话结束或后台低内存时清空所有帧引用，避免 4 张全屏位图常驻 Native/显存导致 LMK。 */
+    @Synchronized fun clear() {
+        latest = null
+        pending = null
+        shown = null
+        previous = null
+        overwritten = 0
+    }
 }
