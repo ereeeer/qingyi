@@ -5,6 +5,25 @@ import org.junit.Test
 
 class StabilizeAndWhiteBlockTest {
 
+    @Test
+    fun scanDeadline_keepsEarliestScanAcrossFrequentFramesAndAllowsWake() {
+        val deadline = StabilizePolicy.ScanDeadline()
+        assertTrue(deadline.plan(1000L, 250L))
+        for (now in 1010L..1240L step 10) {
+            assertFalse(deadline.plan(now, 250L))
+        }
+        assertEquals(1250L, deadline.dueAtMs)
+        assertTrue(deadline.plan(1240L, 0L))
+        assertFalse(deadline.plan(1241L, 250L))
+        assertEquals(1240L, deadline.dueAtMs)
+        deadline.clear()
+        assertNull(deadline.dueAtMs)
+        assertTrue(deadline.plan(1300L, 60L))
+        // 即使 OCR 到 1500 才空闲，也不能从 1500 重新等待 60ms。
+        assertFalse(deadline.plan(1500L, 60L))
+        assertEquals(1360L, deadline.dueAtMs)
+    }
+
     // --- 1. 静止渐进降频 + 瞬间拉起 ---
 
     @Test

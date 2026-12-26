@@ -500,7 +500,9 @@ class OverlayService : AccessibilityService() {
             for (a in avoids) c.clipOutRect((a.left - appLeft).toFloat(), (a.top - appTop).toFloat(), (a.right - appLeft).toFloat(), (a.bottom - appTop).toFloat())
             c.drawBitmap(f.bitmap, src, src, null)
             // 两遍绘制：先铺全屏遮罩再画中文，避免邻块遮罩裁切译文
+            val maskStart = System.nanoTime()
             for (l in f.labels) l.drawMask(c)
+            val maskMs = (System.nanoTime() - maskStart) / 1e6f
             for (l in f.labels) l.drawText(c)
             c.restore()
             if (f !== drawnFrame) {
@@ -513,7 +515,7 @@ class OverlayService : AccessibilityService() {
             c.drawRect(40f, 80f, 64f, 104f, magentaPaint)
             c.drawRect(64f, 80f, 88f, 104f, greenPaint)
             markX = at[0] + 40; markY = at[1] + 80
-            L.drawCost((System.nanoTime() - tDraw) / 1e6f)
+            L.drawCost((System.nanoTime() - tDraw) / 1e6f, maskMs)
         }
     }
 }

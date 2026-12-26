@@ -577,6 +577,7 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
     // 滑动停稳到首次扫描
     private var scrolling = false
     private var settleAt = 0L
+    private val scanDeadline = StabilizePolicy.ScanDeadline()
     private var settlePending = false
     private var stillFrames = 0
     // 复用单张 OCR 快照位图，避免每次扫描反复分配/释放 ~18MB Native 位图导致堆碎片
@@ -620,10 +621,7 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
             backoff.wake(reason)
             stability.recordWake(reason)
             confirmTracker.clearAll()
-            if (!busy && last != null) {
-                io.removeCallbacks(later)
-                io.post(later)
-            }
+            if (last != null) requestScan(0L)
         }
     }
 
@@ -638,7 +636,7 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
         return "扫描=${scanSeq}次(成$ocrDone) OCR均耗时=${avgOcr}ms/最大=${ocrMaxMs}ms 无障碍累计纠正=${totalFixed}处(未命中=$totalMiss) 排版溢出=${overflowCount.get()}处；横切诊断(行=$mlkitLinesTotal/多词行=$multiElemLinesTotal/候选对=$inlineCandidatePairsTotal/触发=$inlineSplitTotal/间距拒=$inlineRejectGapTotal/首字近距=$leadNearMissTotal/直方图[$histStr])；稳定度[${stability.formatSummary()}]；${translator.summary()}"
     }
 
-    fun stop() { io.removeCallbacks(later); translator.clear() }
+    fun stop() { io.removeCallbacks(later); scanDeadline.clear(); translator.clear() }
     fun close() {
         if (closed) return
         closed = true
@@ -1008,16 +1006,27 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
         publish(); schedule()
     }
 
-    private val later = Runnable { lastScan = System.currentTimeMillis(); scan() }
+    private val later = Runnable {
+        scanDeadline.clear()
+        scan()
+    }
     private var lastScan = 0L
-    private fun schedule() {
+
+    private fun requestScan(delayMs: Long) {
+        if (scanDeadline.plan(SystemClock.uptimeMillis(), delayMs) && !busy) postPendingScan()
+    }
+
+    private fun postPendingScan() {
+        val due = scanDeadline.dueAtMs ?: return
         io.removeCallbacks(later)
+        io.postAtTime(later, due)
+    }
+
+    private fun schedule() {
         val hasUntranslated = retainedPendingNew.isNotEmpty() ||
             items.any { (!translator.cache.containsKey(it.displayKey) || translator.isPartial(it.displayKey)) && !translator.isGiveUp(it.key) && !translator.isGiveUp(it.displayKey) }
-        val msSince = System.currentTimeMillis() - lastScan
-        val delay = backoff.nextDelayMs(settlePending, msSince, hasUntranslated)
-        backoff.consumeWakePending()
-        io.postDelayed(later, delay)
+        val msSince = SystemClock.uptimeMillis() - lastScan
+        requestScan(backoff.nextDelayMs(settlePending, msSince, hasUntranslated))
     }
 
     private fun publish() {
@@ -1070,7 +1079,7 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
         if (!closed && (service.shade || service.unstable)) {
             if (service.shade) skipShade++
             if (service.unstable) skipUnstable++
-            service.main.post { service.refresh() }; io.postDelayed(later, 300); return
+            service.main.post { service.refresh() }; requestScan(300L); return
         }
         if (closed) return
         if (busy) { skipBusy++; return }
@@ -1080,6 +1089,8 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
             L.i("安全", if (pwd) "检测到密码框获焦，暂停文字识别" else "密码框失焦，恢复文字识别")
         }
         if (pwd) { skipPwd++; return }
+        backoff.consumeWakePending()
+        lastScan = SystemClock.uptimeMillis()
         if (settlePending) {
             settlePending = false
             L.i("停稳", "滑动停稳到首次真正开始扫描 间隔 ${SystemClock.uptimeMillis() - settleAt}ms（帧seq=$seq）")
@@ -1104,15 +1115,16 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
         val shotSums = sums.copyOf()
         // 复制一份：后续帧会原地覆盖网格数组，识别结果回来时要用扫描开始时的画面
         val shotGrid = grid?.let { ShiftTrack.Grid(it.w, it.h, it.v.copyOf()) }
-        val began = System.currentTimeMillis()
+        val began = SystemClock.uptimeMillis()
         service.snapshot { snap -> io.post {
         if (closed) { busy = false; if (pendingShotRecycle) { shotBuf?.let { if (!it.isRecycled) it.recycle() }; shotBuf = null; shotCanvas = null; pendingShotRecycle = false }; return@post }
         var fixed = 0
-        val ocrBegan = System.currentTimeMillis()
+        val ocrBegan = SystemClock.uptimeMillis()
         ocr.process(InputImage.fromBitmap(shot, 0))
             .addOnSuccessListener({ io.post(it) }) { result ->
-                val ocrMs = System.currentTimeMillis() - ocrBegan
-                val totalMs = System.currentTimeMillis() - began
+                val ocrFinished = SystemClock.uptimeMillis()
+                val ocrMs = ocrFinished - ocrBegan
+                val totalMs = ocrFinished - began
                 val lag = seq - at
                 ocrDone++; ocrSumMs += ocrMs; ocrMaxMs = maxOf(ocrMaxMs, ocrMs)
                 val curService = OverlayService.instance
@@ -1597,14 +1609,14 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                                 since0 ?: 0L, SystemClock.uptimeMillis())) {
                                 RetainPolicy.TimerAction.STOP -> Unit
                                 RetainPolicy.TimerAction.RETRY_BUSY -> io.postDelayed(tick, 100L)
-                                RetainPolicy.TimerAction.SCAN -> scan()
+                                RetainPolicy.TimerAction.SCAN -> requestScan(0L)
                                 RetainPolicy.TimerAction.FORCE_EXIT -> {
                                     // Busy or not: drop the retained old block now, publish,
                                     // then scan when free so deferred new blocks can enter.
                                     items = items.filter { it.blockId != blockId }
                                     retainedExit("expired_1500ms", blockId, SystemClock.uptimeMillis())
                                     publish()
-                                    if (busy) io.postDelayed({ if (!closed && !busy) scan() }, 100L) else scan()
+                                    requestScan(0L)
                                 }
                             }
                         }
@@ -1699,13 +1711,14 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                     hasPartial = items.any { translator.isPartial(it.displayKey) }
                 )
                 confirmTracker.pruneStale(SystemClock.uptimeMillis())
+                val resultMs = SystemClock.uptimeMillis() - ocrFinished
                 translator.request(toTranslate, id, effectivePkg, isSensitiveCtx)
                 val sampleNote = buildString {
                     if (garbledSamples.isNotEmpty()) append(" 乱码样本=${garbledSamples.joinToString("; ")}")
                     if (splitSamples.isNotEmpty()) append(" 断行样本=${splitSamples.joinToString("; ")}")
                     if (inlineSplitLogs.isNotEmpty()) append(" 横切样本=${inlineSplitLogs.joinToString("; ")}")
                 }
-                L.i("识别", "#$id OCR=${ocrMs}ms(总${totalMs}ms,滞后${lag}帧) 原始=${result.textBlocks.size}块/${rawLines}行 过滤[乱码=$dropGarbled,贴边=$dropEdge,滚边=$dropArea,过小=$dropTiny,少字=$dropNoAlpha,遮挡=$dropOccluded] 去前缀=$trimLead 低对比=$lowContrast -> ${rows.size}行合${groups.size}段(断行:行距=$splitGap/字号=$splitSize/样式=$splitStyle/缩进=$splitIndent)$sampleNote")
+                L.i("识别", "#$id OCR=${ocrMs}ms(总${totalMs}ms,滞后${lag}帧) 扫描到OCR=${ocrBegan - lastScan}ms 结果处理=${resultMs}ms 原始=${result.textBlocks.size}块/${rawLines}行 过滤[乱码=$dropGarbled,贴边=$dropEdge,滚边=$dropArea,过小=$dropTiny,少字=$dropNoAlpha,遮挡=$dropOccluded] 去前缀=$trimLead 低对比=$lowContrast -> ${rows.size}行合${groups.size}段(断行:行距=$splitGap/字号=$splitSize/样式=$splitStyle/缩进=$splitIndent)$sampleNote")
                 val pkgTag = snap.pkg ?: if (snap.rootNull) "空根" else "未知"
                 val missNote = if (missSamples.isNotEmpty()) " 样本=${missSamples.joinToString("; ")}" else ""
                 L.i("无障碍", "包=$pkgTag 节点=${snap.nodes}${if (snap.truncated) "(超600截断)" else ""} 控件文字 ${snap.texts.size}(超长跳过=${snap.overLong}) 耗时=${snap.ms}ms，纠正 $fixed 处，未命中[无框=$missNoBox/长差=$missLen/低似=$missSim]$missNote，滚动区 ${snap.content?.toShortString()}")
@@ -1731,7 +1744,18 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                 publish()
             }
             .addOnFailureListener({ io.post(it) }) { L.e("识别失败", "扫描#$id", it) }
-            .addOnCompleteListener({ io.post(it) }) { busy = false; if (pendingShotRecycle) { shotBuf?.let { if (!it.isRecycled) it.recycle() }; shotBuf = null; shotCanvas = null; pendingShotRecycle = false }; if (settlePending || at != seq || backoff.wakePending) schedule() }
+            .addOnCompleteListener({ io.post(it) }) {
+                if (pendingShotRecycle) {
+                    shotBuf?.let { if (!it.isRecycled) it.recycle() }
+                    shotBuf = null
+                    shotCanvas = null
+                    pendingShotRecycle = false
+                }
+                // OCR 在途时只记录截止时间，完成后才投递，已到期的任务立即执行。
+                if (!closed && (settlePending || at != seq || backoff.wakePending)) schedule()
+                busy = false
+                if (!closed) postPendingScan()
+            }
         } }
     }
 

@@ -108,6 +108,7 @@ object L {
     @Volatile private var lastUrgentAt = 0L
     private var draws = 0; private var slowDraws = 0; private var sum = 0f; private var max = 0f
     private var costDraws = 0; private var slowCosts = 0; private var costSum = 0f; private var costMax = 0f
+    private var maskSum = 0f
     @Volatile private var peakJava = 0L; @Volatile private var peakNative = 0L
     @Volatile private var peakPss = 0; @Volatile private var peakGfx = 0
     @Volatile private var peakTemp = 0; @Volatile private var peakThermal = 0
@@ -256,14 +257,22 @@ object L {
     }
 
     @Synchronized fun draw(ms: Float) { draws++; if (ms > 32f) slowDraws++; sum += ms; max = maxOf(max, ms) }
-    @Synchronized fun drawCost(ms: Float) { costDraws++; if (ms > 8f) slowCosts++; costSum += ms; costMax = maxOf(costMax, ms) }
+    @Synchronized fun drawCost(ms: Float, maskMs: Float) {
+        costDraws++
+        if (ms > 8f) slowCosts++
+        costSum += ms
+        costMax = maxOf(costMax, ms)
+        maskSum += maskMs
+    }
     @Synchronized fun drawStats(): String {
         val avgLag = if (draws > 0) (sum / draws).toInt() else 0
         val avgCost = "%.1f".format(Locale.US, if (costDraws > 0) costSum / costDraws else 0f)
         val mxCost = "%.1f".format(Locale.US, costMax)
-        val s = "绘制 $draws 次(慢帧 $slowDraws)，延迟均值 ${avgLag}ms 最大 ${max.toInt()}ms，onDraw均值 ${avgCost}ms 最大 ${mxCost}ms(超8ms:$slowCosts)"
+        val avgMask = "%.2f".format(Locale.US, if (costDraws > 0) maskSum / costDraws else 0f)
+        val s = "绘制 $draws 次(慢帧 $slowDraws)，延迟均值 ${avgLag}ms 最大 ${max.toInt()}ms，onDraw均值 ${avgCost}ms 最大 ${mxCost}ms(超8ms:$slowCosts)，其中遮罩均值 ${avgMask}ms"
         draws = 0; slowDraws = 0; sum = 0f; max = 0f
         costDraws = 0; slowCosts = 0; costSum = 0f; costMax = 0f
+        maskSum = 0f
         return s
     }
 

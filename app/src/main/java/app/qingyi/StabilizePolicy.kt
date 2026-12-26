@@ -7,6 +7,21 @@ import kotlin.math.abs
  * 纯 Kotlin 无 Android Framework 依赖，便于本地 JUnit 全面单测。
  */
 internal object StabilizePolicy {
+    /** 同一轮只保留最早的扫描时刻，连续来帧不能把停稳扫描一直往后推。 */
+    class ScanDeadline {
+        var dueAtMs: Long? = null
+            private set
+
+        fun plan(nowMs: Long, delayMs: Long): Boolean {
+            val proposed = nowMs + delayMs
+            if (proposed >= (dueAtMs ?: Long.MAX_VALUE)) return false
+            dueAtMs = proposed
+            return true
+        }
+
+        fun clear() { dueAtMs = null }
+    }
+
     // 静止渐进退避阶梯（毫秒）：首扫后无变化逐步降频至 10s 心跳；任意真实变化瞬间拉起为 0ms
     val BACKOFF_STEPS_MS = longArrayOf(250L, 600L, 1500L, 3000L, 6000L, 10_000L)
 
