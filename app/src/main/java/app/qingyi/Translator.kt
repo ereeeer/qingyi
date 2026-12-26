@@ -206,7 +206,10 @@ class Translator(c: Context, private val done: () -> Unit) {
         val future: java.util.concurrent.CompletableFuture<JobResult> =
             java.util.concurrent.CompletableFuture()
     )
-    private data class JobResult(val zh: String?, val error: String?, val called: Boolean)
+    private data class JobResult(
+        val zh: String?, val error: String?, val called: Boolean,
+        val dispatchNs: Long = 0L, val finishedNs: Long = System.nanoTime()
+    )
     private val sentenceQueue = GlobalSentenceQueue<SentenceJob>(
         { it.sk }, { it.text.length }, { it.gen },
         onEvict = { it.future.complete(JobResult(null, "superseded_gen", false)) },
@@ -243,14 +246,15 @@ class Translator(c: Context, private val done: () -> Unit) {
             staleBatch.forEach { it.item.future.complete(JobResult(null, "stale_context", false)) }
             if (liveBatch.isEmpty()) { sentenceQueue.completeBatch(batch.size); continue }
             val net = Net()
+            val dispatchNs = System.nanoTime()
             try {
                 val called = call(liveBatch.map { it.item.text }, 0, net)
                 liveBatch.forEachIndexed { idx, e ->
-                    e.item.future.complete(JobResult(called[idx + 1], null, true))
+                    e.item.future.complete(JobResult(called[idx + 1], null, true, dispatchNs))
                 }
             } catch (ex: Exception) {
                 // Chunk exception: only this chunk fails (NETWORK, called); other chunks keep successes.
-                liveBatch.forEach { it.item.future.complete(JobResult(null, ex.message ?: ex.javaClass.simpleName, true)) }
+                liveBatch.forEach { it.item.future.complete(JobResult(null, ex.message ?: ex.javaClass.simpleName, true, dispatchNs)) }
             } finally {
                 sentenceQueue.completeBatch(batch.size)
             }
@@ -671,6 +675,7 @@ class Translator(c: Context, private val done: () -> Unit) {
             // Global queue: short sentences jump pending long ones across send() batches.
             ensureDispatchers()
             val jobs = HashMap<Pair<Int, Int>, SentenceJob>()
+            val enqueueNs = System.nanoTime()
             sentencesOf.forEachIndexed { bi, sents -> sents.forEachIndexed { si, sent ->
                 val sk = sentKeysOf[bi][si]
                 if (sentenceCache.get(sk, contextSig, sensitiveSnap, nowSend) == null && !isGiveUp(sk)) {
@@ -681,6 +686,10 @@ class Translator(c: Context, private val done: () -> Unit) {
             val calledSet = HashSet<Pair<Int, Int>>()
             val out = HashMap<Pair<Int, Int>, String>()
             val jobErrors = HashMap<Pair<Int, Int>, String>()
+            // 以调度线程实际完成时间计，避免按顺序 get() 抹掉先返回的段落等同批慢句的时间。
+            val parentFinishedNs = HashMap<Int, Long>()
+            var maxQueueNs = 0L
+            var maxCallNs = 0L
             for ((pos, job) in jobs) {
                 val r = runCatching { job.future.get(35, TimeUnit.SECONDS) }
                     .getOrElse {
@@ -690,7 +699,12 @@ class Translator(c: Context, private val done: () -> Unit) {
                         job.future.complete(JobResult(null, "wait_timeout", false))
                         JobResult(null, "wait_timeout", false)
                     }
-                if (r.called) calledSet.add(pos)
+                parentFinishedNs.merge(pos.first, r.finishedNs, ::maxOf)
+                if (r.called) {
+                    calledSet.add(pos)
+                    maxQueueNs = maxOf(maxQueueNs, r.dispatchNs - enqueueNs)
+                    maxCallNs = maxOf(maxCallNs, r.finishedNs - r.dispatchNs)
+                }
                 if (r.zh != null) out[pos] = r.zh
                 else if (r.error != null) jobErrors[pos] = r.error
             }
@@ -709,7 +723,11 @@ class Translator(c: Context, private val done: () -> Unit) {
             if (!stillCurrent) {
                 L.i("翻译", "#$id [$tag] 迟到回调已过期，丢弃结果不回填缓存")
             } else {
-                L.i("翻译", "#$id [$tag] 返回 ${out.size}/${toCall.size} 句待译(${batch.size}条)，耗时 ${cost}ms$net")
+                val firstParent = parentFinishedNs.values.minOrNull() ?: 0L
+                val lastParent = parentFinishedNs.values.maxOrNull() ?: 0L
+                val batchWaitMs = (lastParent - firstParent) / 1_000_000
+                L.i("翻译", "#$id [$tag] 返回 ${out.size}/${toCall.size} 句待译(${batch.size}条)，耗时 ${cost}ms$net" +
+                    "，句排队最大${maxQueueNs / 1_000_000}ms 调用最大${maxCallNs / 1_000_000}ms 段间等批最大${batchWaitMs}ms")
                 var got = 0
                 val backAt = System.currentTimeMillis()
                 val scans = LinkedHashSet<String>()
