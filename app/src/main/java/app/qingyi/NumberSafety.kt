@@ -85,7 +85,7 @@ internal object NumberSafety {
 
     internal fun extractEnglishNumbers(src: String): List<NumericToken> {
         val out = ArrayList<NumericToken>()
-        for (m in EN_NUM_RE.findAll(src)) {
+        for (m in EN_NUM_RE.findAll(src.replace('％', '%'))) {
             val numStr = m.groupValues[3].replace(",", "")
             val base = numStr.toDoubleOrNull() ?: continue
             val unit = m.groupValues[4].lowercase(Locale.ROOT).trim()
@@ -203,7 +203,7 @@ internal object NumberSafety {
                 hasDecimal = dec > 0, hasScale = false, decimals = dec,
                 start = m.range.first, end = m.range.last + 1))
         }
-        for (m in ZH_NUM_RE.findAll(dst)) {
+        for (m in ZH_NUM_RE.findAll(dst.replace('％', '%'))) {
             if (arabicRanges.any { m.range.first in it }) continue // already counted as 百分之X
             val numStr = m.groupValues[3].replace(",", "")
             val base = numStr.toDoubleOrNull() ?: continue
@@ -415,19 +415,20 @@ internal object NumberSafety {
         }
 
         // 单射匹配：每个关键英文数字占一个不同的译文数字，重复借用不算数
-        val usedZh = BooleanArray(zhNums.size)
-        fun assign(idx: Int): Boolean {
-            if (idx >= critical.size) return true
+        // 增广路匹配：重复值缺项时避免穷举排列，仍允许舍入候选重新分配。
+        val owner = IntArray(zhNums.size) { -1 }
+        fun assign(idx: Int, visited: BooleanArray): Boolean {
             for (j in zhNums.indices) {
-                if (!usedZh[j] && valuesMatch(critical[idx], zhNums[j])) {
-                    usedZh[j] = true
-                    if (assign(idx + 1)) return true
-                    usedZh[j] = false
+                if (visited[j] || !valuesMatch(critical[idx], zhNums[j])) continue
+                visited[j] = true
+                if (owner[j] == -1 || assign(owner[j], visited)) {
+                    owner[j] = idx
+                    return true
                 }
             }
             return false
         }
-        if (!assign(0)) {
+        if (critical.size > zhNums.size || critical.indices.any { !assign(it, BooleanArray(zhNums.size)) }) {
             val firstBad = critical.firstOrNull { e -> zhNums.none { z -> valuesMatch(e, z) } } ?: critical.first()
             return ConsistencyResult(
                 false,

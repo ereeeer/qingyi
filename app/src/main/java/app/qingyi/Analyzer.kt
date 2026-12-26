@@ -38,8 +38,9 @@ internal object MaskGeometry {
             .sortedWith(compareBy({ it.top }, { it.left }))
         if (inside.isEmpty()) return listOf(box)
         return inside.mapIndexed { i, l ->
-            val top = if (i == 0) box.top else maxOf(box.top, (inside[i - 1].bottom + l.top) / 2)
-            val bottom = if (i == inside.lastIndex) box.bottom else minOf(box.bottom, (l.bottom + inside[i + 1].top) / 2)
+            // Bridge gaps, but never trim a wider line where OCR rectangles overlap.
+            val top = if (i == 0) box.top else minOf(l.top, (inside[i - 1].bottom + l.top) / 2)
+            val bottom = if (i == inside.lastIndex) box.bottom else maxOf(l.bottom, (l.bottom + inside[i + 1].top) / 2)
             LineBox(
                 maxOf(box.left, l.left - 2), top.coerceAtLeast(box.top),
                 minOf(box.right, l.right + 2), bottom.coerceAtMost(box.bottom)
@@ -1275,7 +1276,7 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                             windowEpoch = captureWindowEpoch,
                             sessionId = captureSessionId,
                             sourceLang = "en",
-                            hasTranslation = { translator.cache.containsKey(it) }
+                            hasTranslation = { translator.cache.containsKey(it) && !translator.isPartial(it) }
                         )?.normKey ?: normKey
                     }
                     val heights = g.map { it.box.height() }.sorted()
@@ -1655,7 +1656,7 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                 }
                 // 仅将原始精确已译块写入会话内 fuzzy 索引（绝不写入 fuzzy 别名，杜绝 A≈B, B≈C 链式传递）
                 for (it in items) {
-                    if (!it.isFuzzyAlias && translator.cache.containsKey(it.key)) {
+                    if (!it.isFuzzyAlias && translator.cache.containsKey(it.key) && !translator.isPartial(it.key)) {
                         sessionFuzzy.putOriginal(
                             SessionFuzzyIndex.Entry(
                                 blockId = it.blockId,

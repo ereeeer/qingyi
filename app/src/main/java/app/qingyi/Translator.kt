@@ -116,7 +116,12 @@ internal class GlobalSentenceQueue<T>(
     @Synchronized fun inFlightCount(): Int = inFlight
     /** Release in-flight slots after dispatch completes (global cap across dispatchers). */
     @Synchronized fun completeBatch(n: Int) { inFlight = maxOf(0, inFlight - n) }
-    @Synchronized fun cancelKey(key: String): Entry<T>? = pending.remove(key)
+    @Synchronized fun cancelPending(item: T): Entry<T>? {
+        val key = keyOf(item)
+        // An older in-flight request may time out after this key was queued again.
+        if (pending[key]?.item !== item) return null
+        return pending.remove(key)
+    }
     @Synchronized fun offer(item: T, nowMs: Long): Entry<T> {
         val k = keyOf(item)
         val old = pending[k]
@@ -377,7 +382,14 @@ class Translator(c: Context, private val done: () -> Unit) {
             }
             return deduped
         }
-        cache[normKey]?.let { raw ->
+        val memoryHit = synchronized(this) {
+            // A partial contains untranslated source (e.g. "5K users"). Only the
+            // successful sentences have passed validation. Keep it display-only
+            // until send() validates the complete parent, without memoizing it.
+            if (isPartial(normKey)) return cache[normKey]
+            cache[normKey]
+        }
+        memoryHit?.let { raw ->
             val v = validate(raw, false) ?: return null
             synchronized(this) { cacheHits++ }
             return v
@@ -686,7 +698,7 @@ class Translator(c: Context, private val done: () -> Unit) {
                     .getOrElse {
                         // Timeout: remove still-pending job and cancel future so the
                         // (possibly scrolled-off) original is never dispatched later.
-                        sentenceQueue.cancelKey(job.sk)
+                        sentenceQueue.cancelPending(job)
                         job.future.complete(JobResult(null, "wait_timeout", false))
                         JobResult(null, "wait_timeout", false)
                     }
@@ -753,8 +765,9 @@ class Translator(c: Context, private val done: () -> Unit) {
                         synchronized(this) { failKinds[e.first] = failed.firstOrNull()?.kind ?: FailKind.MISSING }
                         return@forEachIndexed
                     }
-                    var assembled = DuplicateSentenceGuard.dedupConsecutive(SentenceScheduler.assemble(parts))
+                    var assembled = SentenceScheduler.assemble(parts)
                     if (failed.isEmpty()) {
+                        assembled = DuplicateSentenceGuard.dedupConsecutive(assembled)
                         val wholeCheck = NumberSafety.checkTranslationConsistency(e.second, assembled)
                         if (!wholeCheck.ok) {
                             // Cross-sentence currency etc: do not weld; drop sentence cache so retry is real.
@@ -776,10 +789,14 @@ class Translator(c: Context, private val done: () -> Unit) {
                         synchronized(this) { tries.remove(e.first); giveUp.clearKey(e.first); sentKeysOf[bi].forEach { giveUp.clearKey(it) }; failKinds.remove(e.first) }
                     } else {
                         // Partial: temporary display only. Parent NOT persisted, failed sentences retry alone.
-                        cache[e.first] = assembled
-                        partialKeys.add(e.first)
-                        validated.remove(e.first)
-                        synchronized(this) { failKinds[e.first] = failed.first().kind!! }
+                        synchronized(this) {
+                            if (closed || gen != singleFlight.currentGeneration() ||
+                                contextSig != lastContextSig || sensitiveSnap != currentSensitive) return@forEachIndexed
+                            partialKeys.add(e.first)
+                            validated.remove(e.first)
+                            cache[e.first] = assembled
+                            failKinds[e.first] = failed.first().kind!!
+                        }
                         L.i("翻译", "#$id 部分成功 ${sents.size - failed.size}/${sents.size} 句，父段临时上屏不落盘，问题句单独重试")
                     }
                     chain[e.first]?.let { chain[e.first] = it.copy(backAt = backAt); scans.add("#" + it.scanId) }
