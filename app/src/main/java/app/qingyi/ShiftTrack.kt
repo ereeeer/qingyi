@@ -313,6 +313,46 @@ internal object ShiftTrack {
         return sampledScore(g, p, left, top, dx, dy, minVisible, sx, sy)
     }
 
+    /** Recheck a difficult block against both its original patch and the last
+     * frame translated by the current region motion. At timer expiry (no
+     * previous frame), require a direct near-exact match to the original. */
+    fun confirmsMotion(
+        previous: Grid?, current: Grid, patch: Patch, left: Int, top: Int, dx: Int, dy: Int
+    ): Boolean {
+        if (patch.flat || maxOf(abs(dx), abs(dy)) >= InheritancePolicy.SUSPECT_DRIFT_PX) return false
+        if (previous != null && (previous.w != current.w || previous.h != current.h)) return false
+        val x = g0(left)
+        val y = g0(top)
+        val nx = g0(left + dx)
+        val ny = g0(top + dy)
+        val (sx, sy) = sampleShape(patch, 1024)
+        var diff = 0
+        var minDelta = 255
+        var maxDelta = -255
+        var count = 0
+        var low = 255
+        var high = 0
+        for (j in 0 until patch.h step sy) {
+            if (y + j !in 0 until current.h || ny + j !in 0 until current.h) continue
+            for (i in 0 until patch.w step sx) {
+                if (x + i !in 0 until current.w || nx + i !in 0 until current.w) continue
+                val sample = current.at(nx + i, ny + j)
+                // Allow a global brightness change, but reject a locally different
+                // glyph even when most samples fall on the same blank background.
+                val delta = sample - patch.v[j * patch.w + i]
+                minDelta = minOf(minDelta, delta)
+                maxDelta = maxOf(maxDelta, delta)
+                if (maxDelta - minDelta > 24 || abs(delta) > 48) return false
+                low = minOf(low, sample)
+                high = maxOf(high, sample)
+                diff += if (previous != null) abs(previous.at(x + i, y + j) - sample) else abs(delta)
+                count++
+            }
+        }
+        val total = ((patch.w + sx - 1) / sx) * ((patch.h + sy - 1) / sy)
+        return count >= maxOf(16, total / 3) && high - low >= 24 && diff <= count * 4
+    }
+
     /** 一维剖面位移估计：返回使 profile 对齐的位移（像素，STEP 的倍数）。剖面太平坦时返回 0。 */
     fun estimateProfileShift(prev: IntArray, now: IntArray, maxShiftPx: Int): Int {
         if (prev.size != now.size || now.size < 8) return 0
@@ -366,10 +406,23 @@ internal object ShiftTrack {
         budget: SearchBudget = SearchBudget(),
         allow2D: Boolean = true,
         predDx: Int = 0,
-        predDy: Int = 0
+        predDy: Int = 0,
+        rowError: Float? = null
     ): Match {
         val s0 = score(g, p, left, top, 0, 0, 0.2f)
         if (p.flat) return Match(0, 0, s0, s0 in 0f..GOOD, MatchStatus.FLAT)
+        // Full-height row signatures and the frame profile agree. Check that location
+        // before accepting a merely similar stationary patch or starting a search.
+        // Odd-pixel scrolling can alias the STEP=2 grid even with exact row sums.
+        if (rowError != null && rowError <= 0.5f && verticalDy != null &&
+            abs(verticalDy - hintDy) <= STEP && abs(verticalDy) < InheritancePolicy.SUSPECT_DRIFT_PX &&
+            (verticalDy != 0 || s0 > GOOD)) {
+            val moved = if (verticalDy == 0) s0 else score(g, p, left, top, 0, verticalDy)
+            val limit = if (rowError <= 0.125f && verticalDy % STEP != 0) GOOD * 2 else GOOD
+            if (moved in 0f..limit && (s0 < 0f || s0 > GOOD || moved + 2f < s0)) {
+                return Match(0, verticalDy, moved, true, MatchStatus.VERIFIED)
+            }
+        }
         if (s0 in 0f..GOOD) return Match(0, 0, s0, true, MatchStatus.VERIFIED)
 
         var bestScore = Float.MAX_VALUE

@@ -38,14 +38,16 @@ internal object MaskGeometry {
             .sortedWith(compareBy({ it.top }, { it.left }))
         if (inside.isEmpty()) return listOf(box)
         return inside.mapIndexed { i, l ->
-            val top = if (i == 0) box.top else maxOf(box.top, (inside[i - 1].bottom + l.top) / 2)
-            val bottom = if (i == inside.lastIndex) box.bottom else minOf(box.bottom, (l.bottom + inside[i + 1].top) / 2)
+            // Bridge gaps, but never trim a wider line where OCR rectangles overlap.
+            val top = if (i == 0) box.top else minOf(l.top, (inside[i - 1].bottom + l.top) / 2)
+            val bottom = if (i == inside.lastIndex) box.bottom else maxOf(l.bottom, (l.bottom + inside[i + 1].top) / 2)
             LineBox(
                 maxOf(box.left, l.left - 2), top.coerceAtLeast(box.top),
                 minOf(box.right, l.right + 2), bottom.coerceAtMost(box.bottom)
             )
         }.filter { it.right > it.left && it.bottom > it.top }
     }
+    fun edgePad(predicted: Boolean): Int = if (predicted) ShiftTrack.STEP else 1
     fun maxLines(boxH: Int, lineH: Int): Int = if (lineH <= 0) 1 else maxOf(1, boxH / lineH)
     /** Middle-ellipsize keeping the tail (numbers/units at sentence end must survive). */
     fun ellipsizePreservingTail(text: String, keepHead: Int, keepTail: Int = 20): String {
@@ -103,6 +105,19 @@ internal object MaskGeometry {
     /** Below-60% floor used only when middle-ellipsized text still overflows:
      *  shrink smaller rather than let layout END-truncate the tail. */
     fun overflowMinSize(size: Float): Float = size * 0.4f
+}
+
+internal object OverlayContinuity {
+    fun drawable(text: String?, maskSafe: Boolean, visibleWidth: Int, visibleHeight: Int): Boolean =
+        maskSafe && visibleWidth > 0 && visibleHeight > 0 && !text.isNullOrBlank()
+
+    /** Accept a merged paragraph, but never a bare substring like "Price 5" in "Price 50". */
+    fun coversSource(old: String, replacement: String): Boolean {
+        if (InheritancePolicy.shouldKeepOldMaskDuringRetranslate(old, replacement)) return true
+        val key = CacheKeys.losslessNormKey(old)
+        val next = CacheKeys.losslessNormKey(replacement)
+        return key.length >= 6 && " $next ".contains(" $key ")
+    }
 }
 
 internal object RetainPolicy {
@@ -300,8 +315,12 @@ class Label(
         alpha = 255 // 104：遮罩恒不透明，只淡文字，防预测态重影露原文
     }
 
+    internal fun maskRects(): List<LineBox> =
+        MaskGeometry.lineMaskRects(LineBox(box.left, box.top, box.right, box.bottom), lineBoxes)
+
     private fun ensurePrepared(): PreparedLayout? {
         val text = zh ?: return null
+        if (!OverlayContinuity.drawable(text, look.maskSafe, minOf(box.right, maxRight) - box.left, box.height())) return null
         prepared?.let { return it }
         val built = buildPreparedLayout(text, box.width(), box.height(), look, size, maxRight - box.left, key)
         prepared = built
@@ -309,19 +328,16 @@ class Label(
     }
 
     fun drawMask(c: Canvas) {
-        if (!look.maskSafe) return
         ensurePrepared() ?: return
-        // Per-line mask: cover each original line (top lines included), not the full paragraph box.
-        c.save()
-        c.clipRect(box.left, box.top, box.right, box.bottom)
-        for (r in MaskGeometry.lineMaskRects(LineBox(box.left, box.top, box.right, box.bottom), lineBoxes)) {
-            c.drawRect(r.left.toFloat(), r.top.toFloat(), r.right.toFloat(), r.bottom.toFloat(), maskPaint)
+        // The host clips the viewport and excluded windows. Let a narrow
+        // fringe outside OCR boxes cover antialiasing and grid rounding.
+        val pad = MaskGeometry.edgePad(predicted = alpha < 255)
+        for (r in maskRects()) {
+            c.drawRect((r.left - pad).toFloat(), (r.top - pad).toFloat(), (r.right + pad).toFloat(), (r.bottom + pad).toFloat(), maskPaint)
         }
-        c.restore()
     }
 
     fun drawText(c: Canvas) {
-        if (!look.maskSafe) return
         val p = ensurePrepared() ?: return
         val top = box.top + maxOf(0, (box.height() - p.layout.height) / 2)
         c.save(); c.clipRect(box.left, box.top, maxRight, box.bottom)
@@ -496,11 +512,6 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                 lineBoxes = lineBoxes.map { LineBox(it.left + dx, it.top + dy, it.right + dx, it.bottom + dy) }
             }
         }
-        fun setBoxShifted(left: Int, top: Int, right: Int, bottom: Int) {
-            shiftLineBoxes(left - box.left, top - box.top)
-            box.set(left, top, right, bottom)
-            anchorBox = LineBox(box.left, box.top, box.right, box.bottom)
-        }
         /** Every box move goes through here so lineBoxes translate with it:
          *  main scroll track, late-OCR alignment and keepalive alike.
          *  Anchor semantics (103 design, confirmed): anchorBox is the last
@@ -537,6 +548,30 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
     private val translator = Translator(app) { io.post { publish(); schedule() } }
     init { Translator.shown = translator }
     private var items = listOf<Item>()
+
+    private fun drawableText(item: Item): String? {
+        val r = item.box
+        val visibleW = minOf(r.right, width) - maxOf(r.left, 0)
+        val visibleH = minOf(r.bottom, last?.height ?: 0) - maxOf(r.top, 0)
+        val text = translator.cache[item.displayKey]
+        return if (OverlayContinuity.drawable(text, item.style.maskSafe, visibleW, visibleH)) text else null
+    }
+
+    private fun readyToReplace(item: Item): Boolean =
+        drawableText(item) != null && !translator.isPartial(item.displayKey)
+
+    private fun canContinue(item: Item, epoch: Long): Boolean =
+        item.windowEpoch == epoch && item.layerId == lastActiveLayer && item.focusId == lastFocusedWinId &&
+            !item.suspectDrift && RetainPolicy.clickabilityAllows(item.clickability) && drawableText(item) != null
+
+    private fun stillVisibleAtExpiry(item: Item): Boolean {
+        val service = OverlayService.instance ?: return false
+        if (service.shade || service.unstable || !canContinue(item, service.windowEpoch)) return false
+        val patch = item.patch ?: return false
+        val current = grid ?: return false
+        return ShiftTrack.confirmsMotion(null, current, patch, item.box.left, item.box.top, 0, 0)
+    }
+
     private var sums = IntArray(0); private var cols = 0
     private var profile = IntArray(0); private var shift = 0
     // 横向位移：抽样网格与列剖面
@@ -751,7 +786,8 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                 g, p, r.left, r.top, r.right, r.bottom,
                 verticalDy = vDy, hintDx = 0, hintDy = shift,
                 maxSearch = 96, frameW = frameW, frameH = frameH,
-                budget = motionBudget, allow2D = false, predDx = predDx, predDy = predDy
+                budget = motionBudget, allow2D = false, predDx = predDx, predDy = predDy,
+                rowError = if (n.regionId == 1 && !n.isFixed && !n.suspectDrift) n.error else null
             )
             if (m1.ok && m1.status == ShiftTrack.MatchStatus.VERIFIED) {
                 if (applyOffsetIfVisible(n, m1.dx, m1.dy)) {
@@ -819,7 +855,7 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
             stillPending.addAll(pending)
         }
 
-        // Phase 3: 排除固定栏的区域共识 + 三态生命周期（已验证 / 最多1帧半透明预测 / 失跟立即隐藏，绝不原位滞留旧坐标）
+        // Phase 3: 区域共识与逐块复核；只有未能复核的位移才消耗短时预测额度。
         val scrollCandidates = items.count { it.regionId == 1 && !it.isFixed }
         val minSupport = if (scrollCandidates >= 4) 3 else 2
         val consensus = ShiftTrack.computeConsensusShift(observations, regionId = 1, minSupport = minSupport, tolerancePx = 16)
@@ -827,7 +863,7 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
         tracked.addAll(verifiedItems)
         for (entry in stillPending) {
             val n = entry.item
-            val regionConsensus = if (n.regionId == 1) consensus else null
+            val regionConsensus = if (n.regionId == 1 && !n.isFixed) consensus else null
             val p = n.patch
             // 若同区有可靠共识位移，先用一次低成本直接验证尝试升级为 VERIFIED
             if (!n.isFixed && regionConsensus != null && g != null && p != null && !p.flat) {
@@ -840,6 +876,27 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                     tracked.add(n)
                     continue
                 }
+            }
+            // A confirmed match is independent of the short unverified grace period.
+            val fixed = n.isFixed || n.regionId == 0
+            val dx = regionConsensus?.dx ?: if (fixed) 0 else shiftX
+            val dy = when {
+                fixed -> 0
+                regionConsensus != null -> regionConsensus.dy
+                abs(shiftX) <= ShiftTrack.STEP && n.error <= 0.125f -> entry.verticalDy ?: shift
+                else -> shift
+            }
+            if (prevG != null && g != null && p != null && !n.suspectDrift &&
+                n.windowEpoch == winEpoch && n.layerId == lastActiveLayer && n.focusId == lastFocusedWinId &&
+                drawableText(n) != null &&
+                ShiftTrack.confirmsMotion(prevG, g, p, n.box.left, n.box.top, dx, dy) &&
+                applyOffsetIfVisible(n, dx, dy)) {
+                n.trackState = ShiftTrack.TrackState.VERIFIED
+                n.predictedFrames = 0
+                n.miss = 0
+                n.holdSinceMs = 0L
+                tracked.add(n)
+                continue
             }
             val outcome = ShiftTrack.resolveBlockLifecycle(entry.match, n.isFixed, n.predictedFrames, regionConsensus)
             when (outcome.state) {
@@ -865,7 +922,9 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                         frameH = frameH
                     )
                     if (clipped != null) {
-                        n.setBoxShifted(clipped.left, clipped.top, clipped.right, clipped.bottom)
+                        // The clipped intersection is a visibility gate only. Keep the
+                        // original layout size and translate every line by the full shift.
+                        n.moveTo(n.box.left + outcome.dx, n.box.top + outcome.dy)
                         n.trackState = ShiftTrack.TrackState.PREDICTED
                         n.predictedFrames = outcome.predictedFrames
                         if (n.holdSinceMs == 0L) n.holdSinceMs = nowMs
@@ -883,8 +942,8 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                 ShiftTrack.TrackState.LOST -> {
                     // 改造既有 miss < 2 幽灵保活：仅对已译块在同窗同层且有可信位移支撑时随位移裁剪续命，绝不原地钉死
                     val hasZh = translator.cache.containsKey(n.displayKey)
-                    val dispDx = regionConsensus?.dx ?: if (lastFrameTrusted) lastTrustedDx else 0
-                    val dispDy = regionConsensus?.dy ?: if (lastFrameTrusted) lastTrustedDy else 0
+                    val dispDx = regionConsensus?.dx ?: if (lastFrameTrusted && !fixed) lastTrustedDx else 0
+                    val dispDy = regionConsensus?.dy ?: if (lastFrameTrusted && !fixed) lastTrustedDy else 0
                     val dispOk = (regionConsensus != null) || (lastFrameTrusted && abs(shift) < InheritancePolicy.SUSPECT_DRIFT_PX && abs(shiftX) < InheritancePolicy.SUSPECT_DRIFT_PX)
                     val clipped = if (hasZh) InheritancePolicy.canRenewKeepalive(
                         missCount = n.miss,
@@ -899,7 +958,7 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                     ) else null
                     if (clipped != null) {
                         val nowMs = SystemClock.uptimeMillis()
-                        n.setBoxShifted(clipped.left, clipped.top, clipped.right, clipped.bottom)
+                        n.moveTo(n.box.left + dispDx, n.box.top + dispDy)
                         n.trackState = ShiftTrack.TrackState.PREDICTED
                         n.predictedFrames++
                         if (n.holdSinceMs == 0L) n.holdSinceMs = nowMs
@@ -929,9 +988,9 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
         lastTrustedDy = frameDy
         lastFrameTrusted = frameTrusted
         val kept = ArrayList<Item>()
+        val drawable = tracked.filterTo(HashSet()) { drawableText(it) != null }
         tracked.sortedWith(
-            compareBy<Item> { it.error >= 0.5f }
-                .thenByDescending { translator.cache.containsKey(it.key) }
+            compareByDescending<Item> { it in drawable }
                 .thenBy { it.error }
         ).forEach { n ->
             if (kept.none { overlap(it.box, n.box) }) kept.add(n)
@@ -1035,10 +1094,10 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
         val labels = items.map {
             // 同一行右侧有别的文字块时不越过它
             val next = items.filter { o -> o !== it && o.box.left >= it.box.right && o.box.top < it.box.bottom && o.box.bottom > it.box.top }.minOfOrNull { o -> o.box.left - 8 }
-            val zh = translator.cache[it.displayKey]
+            val zh = drawableText(it)
             val fontSize = sizes(it.anchorLine) * scale
-            val maxR = minOf(it.box.right + it.room, next ?: width)
-            val prep = if (zh != null && it.style.maskSafe) {
+            val maxR = maxOf(it.box.right, minOf(it.box.right + it.room, next ?: width))
+            val prep = if (zh != null) {
                 val lk = LayoutKey(it.displayKey, zh, it.box.width(), it.box.height(), (fontSize * 10f).toInt(), it.style.bold, it.style.ink, maxR - it.box.left)
                 layoutCache[lk] ?: Label.buildPreparedLayout(zh, it.box.width(), it.box.height(), it.style, fontSize, maxR - it.box.left, it.key).also { p ->
                     layoutCache[lk] = p
@@ -1341,7 +1400,7 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                     val nId = n.toIdentity(translator.cache.containsKey(n.displayKey)).copy(sessionId = captureSessionId)
                     val blockers = items.filter {
                         Rect.intersects(it.box, n.box) &&
-                            translator.cache.containsKey(it.displayKey) &&
+                            drawableText(it) != null &&
                             !(lag == 0 && it.trackState == ShiftTrack.TrackState.PREDICTED)
                     }
                     if (blockers.isEmpty()) return@filter true
@@ -1492,7 +1551,7 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                                     }
                                     stability.recordTopologySwitch()
                                 }
-                                if (translator.cache.containsKey(n.displayKey)) {
+                                if (readyToReplace(n)) {
                                     staleBlocks.add(old)
                                     staleSegs.add(n)
                                 } else {
@@ -1534,29 +1593,46 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                     !blocked
                 }
                 val dropLocked = trackedNow.size - accepted.size
-                val replacing = accepted.filter { n -> n !in staleSegs && items.any { translator.cache.containsKey(it.displayKey) && Rect.intersects(it.box, n.box) } }
+                val replacing = accepted.filter { n -> n !in staleSegs && items.any { drawableText(it) != null && Rect.intersects(it.box, n.box) } }
                 val waiting = replacing.filter { it.key !in unconfirmed }
                 unconfirmed = replacing.map { it.key }.toSet()
                 if (waiting.isNotEmpty()) { L.i("确认帧", "扫描#$id ${waiting.size} 段待复核"); schedule() }
                 // 重翻占位策略：仅在确认 OCR 抖动时才保留旧遮罩占位；语义可能变化或不确定时直接撤掉旧遮罩露出原文
                 val ready = accepted.filter { it !in waiting }.filter { n ->
-                    translator.cache.containsKey(n.displayKey) ||
+                    readyToReplace(n) ||
                         items.none { old ->
-                            translator.cache.containsKey(old.displayKey) &&
+                            drawableText(old) != null &&
                                 Rect.intersects(old.box, n.box) &&
                                 InheritancePolicy.shouldKeepOldMaskDuringRetranslate(old.text, n.text)
                         }
                 }
-                // 104 P1-3：改替换路径保留旧块——新块还没译出且旧块已上屏锁定时，旧块不撤，
-                // 新块先不进 items（翻译请求照发），译出后再替换；保留有 1500ms 硬上限，窗口变了不保留。
+                // Fresh OCR confirms the incumbent independently of the 1500ms
+                // grace period for ambiguous late results. Keep its own geometry.
                 val nowRetainMs = SystemClock.uptimeMillis()
                 var retainedOld = 0
                 var retainedExpired = 0
+                fun confirmedIncumbent(old: Item): Boolean {
+                    if (!canContinue(old, captureWindowEpoch) || isSensitiveCtx) return false
+                    val evidence = trackedNow.filter { Rect.intersects(it.box, old.box) }
+                    if (evidence.isEmpty() || evidence.any { !RetainPolicy.clickabilityAllows(it.clickability) }) return false
+                    val source = evidence.sortedWith(compareBy({ it.box.top }, { it.box.left })).joinToString(" ") { it.text }
+                    if (!OverlayContinuity.coversSource(old.text, source)) return false
+                    retainedExit("confirmed", old.blockId, nowRetainMs)
+                    return true
+                }
                 fun shouldRetainOld(old: Item, newBlocks: List<Item>): Boolean {
-                    if (!translator.cache.containsKey(old.displayKey) || translator.isPartial(old.displayKey)) return false
-                    // 1500ms hard cap checked first: no exit path may extend retention.
+                    val successors = newBlocks.filter { Rect.intersects(it.box, old.box) }
+                    if ((successors.isEmpty() || !successors.all(::readyToReplace)) && confirmedIncumbent(old)) return true
+                    if (!readyToReplace(old)) return false
+                    // Expire ambiguous holds even if OCR is busy. Only independent
+                    // current-frame evidence can restore an incumbent.
                     retainedOldSince[old.blockId]?.let { since0 ->
                         if (RetainPolicy.expired(since0, nowRetainMs)) {
+                            if (lag > 0 && successors.any { !readyToReplace(it) } &&
+                                successors.all { RetainPolicy.clickabilityAllows(it.clickability) } && stillVisibleAtExpiry(old)) {
+                                retainedExit("verified", old.blockId, nowRetainMs)
+                                return true
+                            }
                             retainedExpired++
                             retainedExit("expired_1500ms", old.blockId, nowRetainMs)
                             return false
@@ -1592,9 +1668,16 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                         val blockId = old.blockId
                         lateinit var tick: Runnable
                         tick = Runnable {
-                            val since0 = retainedOldSince[blockId]
-                            when (RetainPolicy.timerAction(closed, since0 != null, busy,
-                                since0 ?: 0L, SystemClock.uptimeMillis())) {
+                            val since0 = retainedOldSince[blockId]?.takeIf { it == since }
+                            val nowMs = SystemClock.uptimeMillis()
+                            val action = RetainPolicy.timerAction(closed, since0 != null, busy, since0 ?: 0L, nowMs)
+                            if (action == RetainPolicy.TimerAction.FORCE_EXIT &&
+                                items.any { it.blockId == blockId && stillVisibleAtExpiry(it) }) {
+                                retainedExit("verified", blockId, nowMs)
+                                if (!busy) schedule()
+                                return@Runnable
+                            }
+                            when (action) {
                                 RetainPolicy.TimerAction.STOP -> Unit
                                 RetainPolicy.TimerAction.RETRY_BUSY -> io.postDelayed(tick, 100L)
                                 RetainPolicy.TimerAction.SCAN -> scan()
@@ -1613,12 +1696,12 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                     return true
                 }
                 val staleReadyAll = accepted.filter { it in staleSegs }
-                val candidateNew = ready + staleReadyAll
+                val candidateNew = ready.filter { r -> staleReadyAll.none { Rect.intersects(it.box, r.box) } } + staleReadyAll
                 val retainedOldBlocks = items.filter { old ->
                     (old in staleBlocks || candidateNew.any { Rect.intersects(it.box, old.box) }) &&
                         shouldRetainOld(old, candidateNew)
                 }
-                val retainedSet = retainedOldBlocks.toSet()
+                val retainedSet = retainedOldBlocks.toMutableSet()
                 // 被保留旧块挡住的未译新块本轮不进 items，避免与旧块叠画；译出后下轮替换
                 // Overlap connected component: defer every new block touching a retained old
                 // block (translated or not), expanded transitively, so partial new
@@ -1636,16 +1719,27 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                     }
                 }
                 val deferredNew = candidateNew.filter { it in deferredSet }
-                val readyFinal = ready.filter { it !in deferredNew }
+                val readyFinal = candidateNew.filter { it !in staleSegs && it !in deferredSet }
                 val staleReady = staleReadyAll.filter { it !in deferredNew }
+                // A ready successor can itself be deferred by a neighbouring
+                // retained block. Recheck removal against the actual commit.
+                val committed = readyFinal + staleReady
+                for (old in items) {
+                    if (old in staleBlocks && old !in retainedSet && deferredNew.any { Rect.intersects(it.box, old.box) } &&
+                        committed.none { Rect.intersects(it.box, old.box) } && confirmedIncumbent(old)) {
+                        retainedSet.add(old)
+                    }
+                }
                 val staleRemoved = items.count { it in staleBlocks && it !in retainedSet }
                 // 每块替换次数：新块真正替换旧块时计数
-                for (n in readyFinal + staleReady) {
+                for (n in committed) {
                     if (items.any { old -> old !in retainedSet && Rect.intersects(old.box, n.box) && translator.cache.containsKey(old.displayKey) }) {
                         n.replaceCount = stability.recordBlockReplace(n.key)
                     }
                 }
-                items = items.filter { old -> old in retainedSet || (old !in staleBlocks && staleReady.none { Rect.intersects(it.box, old.box) } && readyFinal.none { Rect.intersects(it.box, old.box) }) } + readyFinal.filter { r -> staleReady.none { Rect.intersects(it.box, r.box) } } + staleReady
+                items = items.filter { old ->
+                    old in retainedSet || (old !in staleBlocks && committed.none { Rect.intersects(it.box, old.box) })
+                } + committed
                 run {
                     val liveIds = items.map { it.blockId }.toSet()
                     for (deadId in retainedOldSince.keys.filter { it !in liveIds }) {
@@ -1682,7 +1776,7 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                 if (backoff.settled) stability.recordSettledScan()
                 // 提交变更只算已译上屏的新段；未译段反复被采用不算变更，否则静止永不达成
                 val committedChanges = readyFinal.size + staleReady.size // 103-comparable count
-                val committedTranslated = (readyFinal + staleReady).count { translator.cache.containsKey(it.displayKey) && !translator.isPartial(it.displayKey) }
+                val committedTranslated = committed.count(::readyToReplace)
                 if (committedChanges > 0) {
                     repeat(committedChanges) { stability.recordActualReplace() }
                     lastCommittedGrid = shotGrid
