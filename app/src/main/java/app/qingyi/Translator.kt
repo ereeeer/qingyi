@@ -117,6 +117,9 @@ internal class GlobalSentenceQueue<T>(
     /** Release in-flight slots after dispatch completes (global cap across dispatchers). */
     @Synchronized fun completeBatch(n: Int) { inFlight = maxOf(0, inFlight - n) }
     @Synchronized fun cancelKey(key: String): Entry<T>? = pending.remove(key)
+    /** A timed-out waiter must not cancel a newer job occupying the same key. */
+    @Synchronized fun cancelIfSame(key: String, item: T): Entry<T>? =
+        pending[key]?.takeIf { it.item === item }?.also { pending.remove(key) }
     @Synchronized fun offer(item: T, nowMs: Long): Entry<T> {
         val k = keyOf(item)
         val old = pending[k]
@@ -155,6 +158,12 @@ internal class GlobalSentenceQueue<T>(
         inFlight += batch.size
         return batch
     }
+}
+
+/** Bounded sentence wait. The caller handles the timed-out job as an uncalled result. */
+internal object SentenceWait {
+    fun <T> await(future: java.util.concurrent.CompletableFuture<T>, timeoutMs: Long, onFailure: () -> T): T =
+        runCatching { future.get(timeoutMs, TimeUnit.MILLISECONDS) }.getOrElse { onFailure() }
 }
 
 /** Dispatch-time guard: a queued sentence is sent only if its generation, context sig
@@ -682,14 +691,14 @@ class Translator(c: Context, private val done: () -> Unit) {
             val out = HashMap<Pair<Int, Int>, String>()
             val jobErrors = HashMap<Pair<Int, Int>, String>()
             for ((pos, job) in jobs) {
-                val r = runCatching { job.future.get(35, TimeUnit.SECONDS) }
-                    .getOrElse {
+                val r = SentenceWait.await(job.future, 35_000L) {
                         // Timeout: remove still-pending job and cancel future so the
                         // (possibly scrolled-off) original is never dispatched later.
-                        sentenceQueue.cancelKey(job.sk)
-                        job.future.complete(JobResult(null, "wait_timeout", false))
-                        JobResult(null, "wait_timeout", false)
-                    }
+                        sentenceQueue.cancelIfSame(job.sk, job)
+                        val timeout = JobResult(null, "wait_timeout", false)
+                        job.future.complete(timeout)
+                        timeout
+                }
                 if (r.called) calledSet.add(pos)
                 if (r.zh != null) out[pos] = r.zh
                 else if (r.error != null) jobErrors[pos] = r.error
