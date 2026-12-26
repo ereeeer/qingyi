@@ -118,6 +118,39 @@ internal object RetainPolicy {
         busy -> TimerAction.RETRY_BUSY
         else -> TimerAction.SCAN
     }
+
+    data class ReplacementDecision(val exitReason: String?, val pendingKeys: List<String> = emptyList())
+
+    /** Decide whether to keep an on-screen translation while an overlapping replacement is pending. */
+    fun pendingReplacement(
+        old: Analyzer.Item,
+        candidates: List<Analyzer.Item>,
+        windowEpoch: Long,
+        layerId: Int,
+        focusId: Int,
+        lag: Int,
+        isFullyTranslated: (Analyzer.Item) -> Boolean
+    ): ReplacementDecision {
+        fun exit(reason: String) = ReplacementDecision(reason)
+        if (!clickabilityAllows(old.clickability)) {
+            return exit(if (old.clickability == InheritancePolicy.Clickability.CLICKABLE) "clickable" else "unknown_clickable")
+        }
+        if (old.trackState == ShiftTrack.TrackState.PREDICTED) return exit("predicted")
+        if (old.windowEpoch != windowEpoch) return exit("window")
+        if (old.layerId != layerId) return exit("layer")
+        if (old.focusId != focusId) return exit("focus")
+        val overlapping = candidates.filter { Rect.intersects(it.box, old.box) }
+        if (overlapping.isEmpty()) return exit("gone")
+        if (overlapping.any { !clickabilityAllows(it.clickability) }) {
+            return exit(if (overlapping.any { it.clickability == InheritancePolicy.Clickability.CLICKABLE }) "new_clickable" else "new_unknown_clickable")
+        }
+        if (overlapping.any { it.trackState == ShiftTrack.TrackState.PREDICTED }) return exit("new_predicted")
+        if (overlapping.all(isFullyTranslated)) return exit("translated")
+        if (lag == 0 && overlapping.none { isSameOrCoveringSource(old.text, it.text, old.suspectDrift) }) {
+            return exit("content_changed")
+        }
+        return ReplacementDecision(null, overlapping.map { it.key })
+    }
 }
 
 internal data class MergeInput(val text: String, val box: LineBox, val style: Style)
@@ -457,7 +490,7 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
     private var inlineSplitTotal = 0
     private var iconVStrippedTotal = 0
 
-    private class Item(
+    internal class Item(
         val key: String,
         val text: String,
         val box: Rect,
@@ -1562,30 +1595,16 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                             return false
                         }
                     }
-                    if (!RetainPolicy.clickabilityAllows(old.clickability)) {
-                        retainedExit(if (old.clickability == InheritancePolicy.Clickability.CLICKABLE) "clickable" else "unknown_clickable", old.blockId, nowRetainMs); return false
-                    }
-                    if (old.trackState == ShiftTrack.TrackState.PREDICTED) { retainedExit("predicted", old.blockId, nowRetainMs); return false }
-                    if (old.windowEpoch != captureWindowEpoch) { retainedExit("window", old.blockId, nowRetainMs); return false }
-                    if (old.layerId != snap.activeLayer) { retainedExit("layer", old.blockId, nowRetainMs); return false }
-                    if (old.focusId != snap.focusedWindowId) { retainedExit("focus", old.blockId, nowRetainMs); return false }
-                    val overlapping = newBlocks.filter { Rect.intersects(it.box, old.box) }
-                    if (overlapping.isEmpty()) { retainedExit("gone", old.blockId, nowRetainMs); return false }
-                    if (overlapping.any { !RetainPolicy.clickabilityAllows(it.clickability) }) {
-                        retainedExit(if (overlapping.any { it.clickability == InheritancePolicy.Clickability.CLICKABLE }) "new_clickable" else "new_unknown_clickable", old.blockId, nowRetainMs); return false
-                    }
-                    if (overlapping.any { it.trackState == ShiftTrack.TrackState.PREDICTED }) { retainedExit("new_predicted", old.blockId, nowRetainMs); return false }
-                    if (overlapping.all { translator.cache.containsKey(it.displayKey) && !translator.isPartial(it.displayKey) }) {
-                        retainedExit("translated", old.blockId, nowRetainMs)
-                        return false
-                    }
-                    if (lag == 0 && overlapping.none { isSameOrCoveringSource(old.text, it.text, old.suspectDrift) }) {
-                        retainedExit("content_changed", old.blockId, nowRetainMs)
+                    val decision = RetainPolicy.pendingReplacement(
+                        old, newBlocks, captureWindowEpoch, snap.activeLayer, snap.focusedWindowId, lag
+                    ) { translator.cache.containsKey(it.displayKey) && !translator.isPartial(it.displayKey) }
+                    if (decision.exitReason != null) {
+                        retainedExit(decision.exitReason, old.blockId, nowRetainMs)
                         return false
                     }
                     val since = retainedOldSince.getOrPut(old.blockId) { nowRetainMs }
                     retainedOld++
-                    retainedPendingNew[old.blockId] = overlapping.map { it.key }
+                    retainedPendingNew[old.blockId] = decision.pendingKeys
                     // Hard-cap wake even without new frames/scans. If a scan is busy at expiry,
                     // keep retrying every 100ms until it runs — never abandon the 1500ms cap.
                     if (since == nowRetainMs) {
