@@ -49,7 +49,17 @@ class CaptureService : Service() {
     private val thread = HandlerThread("capture").apply { start() }
     private val io by lazy { Handler(thread.looper) }
     private val buffers = arrayOfNulls<Bitmap>(5)
-    private val analyzer by lazy { Analyzer(this, io) { f -> OverlayService.instance?.let { s -> Frames.offer(f); s.main.post { Frames.take()?.let { s.submit(it) } } } } }
+    private val analyzer by lazy {
+        Analyzer(this, io) { f ->
+            OverlayService.instance?.let { s ->
+                synchronized(Frames) {
+                    if (stopped) return@let
+                    Frames.offer(f)
+                }
+                s.main.post { if (!stopped) Frames.take()?.let { s.submit(it) } }
+            }
+        }
+    }
 
     private val heartbeat = object : Runnable {
         override fun run() {
@@ -227,7 +237,10 @@ class CaptureService : Service() {
                     readerFirst = false
                     if (full != it.width) L.i("采集", "会话#$sessionId 新缓冲首帧 画面=${it.width}x${it.height} 步幅补齐=$full")
                 }
-                val slot = Frames.free(buffers)
+                val slot = synchronized(Frames) {
+                    if (stopped) return@use
+                    Frames.free(buffers)
+                }
                 if (slot < 0) {
                     bufferDrops++
                     if (bufferDrops == 1 || bufferDrops % 30 == 0) L.i("采集", "会话#$sessionId 帧缓冲池耗尽，累计丢帧 $bufferDrops")
@@ -239,7 +252,10 @@ class CaptureService : Service() {
                     bmp = Bitmap.createBitmap(full, it.height, Bitmap.Config.ARGB_8888); buffers[slot] = bmp
                 }
                 bmp!!.copyPixelsFromBuffer(plane.buffer)
-                Frames.written(bmp!!)
+                synchronized(Frames) {
+                    if (stopped) return@use
+                    Frames.written(bmp!!)
+                }
                 if (OverlayService.instance?.sawItself(bmp!!, it.width) == true) {
                     val mark = OverlayService.instance?.markDesc() ?: ""
                     mainHandler.post {
@@ -262,7 +278,11 @@ class CaptureService : Service() {
     }
 
     override fun onDestroy() {
-        stopped = true
+        // 与采集线程选取缓冲、发布帧互斥，防止旧会话在清空后再次写入。
+        synchronized(Frames) {
+            stopped = true
+            Frames.clear()
+        }
         if (recording) { OverlayService.instance?.stopRecordNow() }
         running = false
         recording = false
