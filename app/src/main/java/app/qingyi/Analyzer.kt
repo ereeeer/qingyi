@@ -6,10 +6,12 @@ import android.os.Handler
 import android.os.SystemClock
 import android.text.*
 import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import kotlin.math.abs
 import java.util.Locale
+import java.util.concurrent.Executor
 
 private val clipped = java.util.Collections.synchronizedSet(HashSet<Int>())
 private val overflowCount = java.util.concurrent.atomic.AtomicInteger()
@@ -65,6 +67,7 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
     private var time = 0L
     private var seq = 0
     private var scanSeq = 0
+    private var generation = 0
     private var busy = false
     private var unconfirmed = setOf<String>()
     private var closed = false
@@ -102,10 +105,18 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
         return "扫描=${scanSeq}次(成$ocrDone) OCR均耗时=${avgOcr}ms/最大=${ocrMaxMs}ms 无障碍累计纠正=${totalFixed}处(未命中=$totalMiss) 排版溢出=${overflowCount.get()}处；${translator.summary()}"
     }
 
-    fun stop() { io.removeCallbacks(later); translator.clear() }
-    fun close() { if (closed) return; closed = true; stop(); translator.close(); ocr.close(); items = emptyList(); last = null }
+    fun stop() {
+        // 已提交的快照和 OCR 仍会回调，等它们释放截图后才能扫描新帧。
+        generation++
+        last = null
+        unconfirmed = emptySet()
+        io.removeCallbacks(later)
+        translator.clear()
+    }
+    fun close() { if (closed) return; closed = true; stop(); translator.close(); ocr.close(); items = emptyList() }
 
     fun onFrame(b: Bitmap, w: Int, t: Long) {
+        if (closed) return
         last = b; width = w; time = t; seq++
         val tPrep = System.nanoTime()
         prepare(b)
@@ -168,6 +179,7 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
     private val later = Runnable { lastScan = System.currentTimeMillis(); scan() }
     private var lastScan = 0L
     private fun schedule() {
+        if (last == null) return
         io.removeCallbacks(later)
         io.postDelayed(later, if (System.currentTimeMillis() - lastScan > 1500) 0L else 250L)
     }
@@ -225,28 +237,48 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
             settlePending = false
             L.i("停稳", "滑动停稳到首次真正开始扫描 间隔 ${SystemClock.uptimeMillis() - settleAt}ms（帧seq=$seq）")
         }
-        busy = true
         val id = ++scanSeq
-        val shot = b.copy(Bitmap.Config.ARGB_8888, false)
+        val shot = try {
+            checkNotNull(b.copy(Bitmap.Config.ARGB_8888, false)) { "截图复制失败" }
+        } catch (e: RuntimeException) {
+            L.e("识别失败", "扫描#$id", e)
+            return
+        }
+        busy = true
+        val startedIn = generation
         val at = seq
         val shotSums = sums.copyOf()
         val began = System.currentTimeMillis()
-        service.snapshot { snap -> io.post {
-        if (closed) { shot.recycle(); busy = false; return@post }
-        var fixed = 0
-        val ocrBegan = System.currentTimeMillis()
-        ocr.process(InputImage.fromBitmap(shot, 0))
-            .addOnSuccessListener({ io.post(it) }) { result ->
+
+        fun finish() {
+            busy = false
+            shot.recycle()
+            if (at != seq) schedule()
+        }
+
+        // 采集线程已退出时无法再派发回调，直接释放该阶段持有的截图。
+        val callback = Executor { if (!io.post(it)) shot.recycle() }
+        fun recognize(snap: OverlayService.Snap) {
+            if (startedIn != generation) return finish()
+            val ocrBegan = System.currentTimeMillis()
+            val task = try {
+                ocr.process(InputImage.fromBitmap(shot, 0))
+            } catch (e: RuntimeException) {
+                L.e("识别失败", "扫描#$id", e)
+                return finish()
+            }
+
+            fun applyResult(result: Text) {
+                val now = last ?: return
+                var fixed = 0
                 val ocrMs = System.currentTimeMillis() - ocrBegan
                 val totalMs = System.currentTimeMillis() - began
                 val lag = seq - at
                 ocrDone++; ocrSumMs += ocrMs; ocrMaxMs = maxOf(ocrMaxMs, ocrMs)
-                if (shot.width != last!!.width || shot.height != last!!.height) {
-                    L.i("识别", "#$id 尺寸变化丢弃结果 shot=${shot.width}x${shot.height} now=${last!!.width}x${last!!.height} 耗时=${totalMs}ms")
-                    return@addOnSuccessListener
+                if (shot.width != now.width || shot.height != now.height) {
+                    L.i("识别", "#$id 尺寸变化丢弃结果 shot=${shot.width}x${shot.height} now=${now.width}x${now.height} 耗时=${totalMs}ms")
+                    return
                 }
-                val live = sums
-                sums = shotSums
                 val area = snap.content
                 val avoidRects = OverlayService.avoidRectsSnapshot().map { Rect(it).apply { offset(-service.frameLeft, -service.frameTop) } }
                 var rawLines = 0; var dropGarbled = 0; var dropEdge = 0; var dropArea = 0; var dropTiny = 0; var dropOccluded = 0
@@ -351,15 +383,13 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                     var key = text.lowercase().filter { it.isLetterOrDigit() }
                     (items.map { it.key } + translator.cache.keys).firstOrNull { similar(it, key) }?.let { key = it }
                     val heights = g.map { it.box.height() }.sorted()
-                    Item(key, text, r, signature(r), g[0].style, heights[heights.size / 2].toFloat(), Style.room(shot, r, width, g[0].style.paper))
+                    Item(key, text, r, signature(r, shotSums), g[0].style, heights[heights.size / 2].toFloat(), Style.room(shot, r, width, g[0].style.paper))
                 }
                 totalFixed += fixed; totalMiss += missNoBox + missLen + missSim
-                sums = live
                 val whole = found.filter { n -> found.none { m ->
                     m !== n && m.key.length > n.key.length && m.key.contains(n.key) &&
                         Rect.intersects(Rect(m.box).apply { inset(0, -(n.line * 2).toInt()) }, n.box) } }
                 val subDedup = found.size - whole.size
-                val now = last!!
                 val trackedNow = whole.filter { track(now, it) }
                 val dropMoved = whole.size - trackedNow.size
                 // 已译区域锁定：只有新段落明显更完整（多 40% 以上文字）才替换；
@@ -440,9 +470,25 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                 }
                 publish()
             }
-            .addOnFailureListener({ io.post(it) }) { L.e("识别失败", "扫描#$id", it) }
-            .addOnCompleteListener({ io.post(it) }) { busy = false; shot.recycle(); if (at != seq) schedule() }
-        } }
+            task.addOnCompleteListener(callback) { completed ->
+                try {
+                    if (startedIn != generation || completed.isCanceled) return@addOnCompleteListener
+                    if (completed.isSuccessful) applyResult(completed.result)
+                    else completed.exception?.let { L.e("识别失败", "扫描#$id", it) }
+                } catch (e: RuntimeException) {
+                    L.e("识别失败", "扫描#$id 处理结果", e)
+                } finally {
+                    finish()
+                }
+            }
+        }
+
+        try {
+            service.snapshot { snap -> callback.execute { recognize(snap) } }
+        } catch (e: RuntimeException) {
+            L.e("识别失败", "扫描#$id 无障碍快照", e)
+            finish()
+        }
     }
 
     /** 误差 = 最佳匹配差异 / 容许上限：<0.25 很像，>=1 表示搜索范围内没有可用匹配。 */
@@ -603,8 +649,9 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
         }
         profile = now
     }
-    private fun rowSum(r: Rect, y: Int) = sums[y * cols + r.right / 4] - sums[y * cols + r.left / 4]
-    private fun signature(r: Rect) = IntArray(r.height()) { rowSum(r, r.top + it) }
+    private fun rowSum(r: Rect, y: Int, source: IntArray = sums) =
+        source[y * cols + r.right / 4] - source[y * cols + r.left / 4]
+    private fun signature(r: Rect, source: IntArray) = IntArray(r.height()) { rowSum(r, r.top + it, source) }
 
     private fun nearlySame(n: Item): Boolean {
         val r = n.box
