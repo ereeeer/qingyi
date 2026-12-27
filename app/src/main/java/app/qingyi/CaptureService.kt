@@ -218,6 +218,7 @@ class CaptureService : Service() {
             lastAt = SystemClock.uptimeMillis()
             lastFrameAt = lastAt
             img.use {
+                if (!visible || stopped) return@use
                 val plane = it.planes[0]
                 val full = plane.rowStride / plane.pixelStride
                 if (frames++ == 0) {
