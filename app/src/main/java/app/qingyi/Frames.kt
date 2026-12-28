@@ -24,4 +24,10 @@ object Frames {
         if (f.bitmap !== shown) { previous = shown; shown = f.bitmap }
         return f
     }
+    @Synchronized fun clear() {
+        latest = null
+        pending = null
+        shown = null
+        previous = null
+    }
 }
