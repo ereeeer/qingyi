@@ -35,9 +35,15 @@ class OverlayService : AccessibilityService() {
     private var rec: Button? = null
     private var recorder: Recorder? = null
     @Volatile var unstable = false
-    /** 窗口/应用切换代次：每次前台应用变化、进入切窗动画或拉下通知栏时递增，用于作废跨窗口的迟到 OCR。 */
+    /** 窗口/应用切换代次：仅在非白名单的真实切页/切应用/拉下通知栏/切窗动画时递增，用于清场与作废跨窗口迟到 OCR。 */
     @Volatile var windowEpoch: Long = 0L
         private set
+    /** 含白名单事件在内的拓扑序号（诊断用；白名单变化不推进 windowEpoch、不清场）。 */
+    @Volatile var topologyEpoch: Long = 0L
+        private set
+    @Volatile internal var lastGenerationKind: GenerationPolicy.ChangeKind = GenerationPolicy.ChangeKind.NONE
+        private set
+    private var prevWindowState = GenerationPolicy.PrevWindowState()
     @Volatile var activePkgName: String? = null
         private set
     private var skipStat = false
@@ -289,6 +295,18 @@ class OverlayService : AccessibilityService() {
         mirror?.let { it.clear(); runCatching { wm.removeView(it) }.onFailure { e -> L.e("悬浮窗异常", "移除画面层失败", e) } }
         close = null
         mirror = null; close = null; markX = -1; markY = -1; lastState = ""
+        prevWindowState = GenerationPolicy.PrevWindowState()
+        lastGenerationKind = GenerationPolicy.ChangeKind.NONE
+    }
+
+    private fun toGenWindowType(t: Int): GenerationPolicy.WindowType = when (t) {
+        AccessibilityWindowInfo.TYPE_APPLICATION -> GenerationPolicy.WindowType.APPLICATION
+        AccessibilityWindowInfo.TYPE_INPUT_METHOD -> GenerationPolicy.WindowType.INPUT_METHOD
+        AccessibilityWindowInfo.TYPE_SYSTEM -> GenerationPolicy.WindowType.SYSTEM
+        AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY -> GenerationPolicy.WindowType.ACCESSIBILITY_OVERLAY
+        AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER -> GenerationPolicy.WindowType.SPLIT_SCREEN_DIVIDER
+        AccessibilityWindowInfo.TYPE_MAGNIFICATION_OVERLAY -> GenerationPolicy.WindowType.MAGNIFICATION_OVERLAY
+        else -> GenerationPolicy.WindowType.OTHER
     }
 
     private fun winType(t: Int) = when (t) {
@@ -316,35 +334,83 @@ class OverlayService : AccessibilityService() {
         appLeft = 0; appTop = 0
         val r = Rect()
         val ws = runCatching { windows }.getOrDefault(emptyList())
+        val winDescs = ArrayList<GenerationPolicy.WindowDesc>(ws.size)
         for (w in ws) {
             w.getBoundsInScreen(r)
+            winDescs.add(
+                GenerationPolicy.WindowDesc(
+                    type = toGenWindowType(w.type),
+                    layer = w.layer,
+                    box = LineBox(r.left, r.top, r.right, r.bottom),
+                    pkg = winPkg(w),
+                    title = runCatching { w.title?.toString() }.getOrNull(),
+                    focused = w.isFocused,
+                    active = w.isActive
+                )
+            )
             when (w.type) {
                 AccessibilityWindowInfo.TYPE_INPUT_METHOD -> bottom = minOf(bottom, r.top)
-                AccessibilityWindowInfo.TYPE_SYSTEM -> if (r.height() > screen.height() / 2) shade = true
+                AccessibilityWindowInfo.TYPE_SYSTEM -> if (r.height() > screen.height() / 2 && r.width() >= (screen.width() * 0.70f).toInt()) shade = true
                 AccessibilityWindowInfo.TYPE_APPLICATION -> if (r.width() * r.height() > screen.width() * screen.height() / 2 && (r.left < 0 || r.right > screen.width())) moving = true
                 else if (r.width() * r.height() > best && r.width() * r.height() > screen.width() * screen.height() / 2) {
                     best = r.width() * r.height(); appLeft = r.left; appTop = r.top
                 }
             }
         }
-        unstable = moving
-        switching = moving
         val p = m.layoutParams as WindowManager.LayoutParams
         val h = maxOf(1, bottom - top)
         if (p.y != top || p.height != h) {
             p.y = top; p.height = h
             runCatching { wm.updateViewLayout(m, p) }.onFailure { L.e("悬浮窗异常", "更新悬浮层尺寸失败", it) }
         }
-        m.apply()
         val imeH = maxOf(0, navBottom - bottom)
         val pkg = runCatching { rootInActiveWindow?.packageName?.toString() }.getOrNull() ?: "未知"
-        val normPkg = if (pkg == "未知" || pkg == packageName) null else pkg
-        if (normPkg != null && normPkg != activePkgName) {
-            activePkgName = normPkg
-            windowEpoch++
-        } else if (moving || shade) {
-            windowEpoch++
+        val insets = wm.currentWindowMetrics.windowInsets
+        val statusBarH = insets.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars()).top
+        val navBarH = insets.getInsetsIgnoringVisibility(WindowInsets.Type.navigationBars()).bottom
+        if (CaptureService.running && capturedVisible && !shade) {
+            val base = ws.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }.minByOrNull { it.layer }
+            val activePkg = if (pkg == "未知") null else pkg
+            if (base != null && activePkg != null && activePkg != packageName && winPkg(base) == activePkg) capturedPkg = activePkg
+            val avoidRes = collectUpperOcclusions(ws, capturedPkg ?: activePkgName ?: activePkg, screen.width(), screen.height(), statusBarH, navBarH)
+            avoidRects = avoidRes.rects
+            hideWholeOverlay = avoidRes.hideWholeOverlay
+        } else {
+            avoidRects = emptyList()
+            hideWholeOverlay = false
         }
+        val transition = GenerationPolicy.classifyWindowTransition(
+            windows = winDescs,
+            rootActivePkg = pkg,
+            ownPkg = packageName,
+            screenW = screen.width(),
+            screenH = screen.height(),
+            imeHeight = imeH,
+            avoidRects = avoidRects.map { LineBox(it.left, it.top, it.right, it.bottom) },
+            prev = prevWindowState,
+            statusBarH = statusBarH,
+            navBarH = navBarH
+        )
+        shade = transition.isRealShade
+        moving = transition.isWindowSwitching
+        unstable = moving
+        switching = moving
+        prevWindowState = transition.nextState
+        if (transition.effectiveActivePkg != null) {
+            activePkgName = transition.effectiveActivePkg
+        }
+        lastGenerationKind = transition.kind
+        if (transition.kind != GenerationPolicy.ChangeKind.NONE) {
+            topologyEpoch++
+            if (transition.shouldClear) {
+                val beforeEpoch = windowEpoch
+                windowEpoch++
+                L.i("切页清场", "generation_change kind=${transition.kind.logTag} before=$beforeEpoch after=$windowEpoch pkg=${activePkgName ?: pkg}")
+            } else {
+                L.i("代次白名单", "generation_whitelist kind=${transition.kind.logTag} topo=$topologyEpoch epoch=$windowEpoch pkg=${activePkgName ?: pkg} ime=$imeH avoid=${avoidRects.size}")
+            }
+        }
+        m.apply()
         val key = "${m.visibility == View.VISIBLE}|${p.height}|$top|$imeH|$shade|$unstable|$capturedVisible|${m.frame?.black == true}|$appLeft,$appTop|$pkg"
         if (key != lastState) {
             lastState = key
@@ -359,21 +425,6 @@ class OverlayService : AccessibilityService() {
                 L.i("窗口明细", detail)
             }
         }
-        if (CaptureService.running && capturedVisible && !shade) {
-            val base = ws.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }.minByOrNull { it.layer }
-            val activePkg = if (pkg == "未知") null else pkg
-            if (base != null && activePkg != null && activePkg != packageName && winPkg(base) == activePkg) capturedPkg = activePkg
-            val insets = wm.currentWindowMetrics.windowInsets
-            val statusBarH = insets.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars()).top
-            val navBarH = insets.getInsetsIgnoringVisibility(WindowInsets.Type.navigationBars()).bottom
-            val avoidRes = collectUpperOcclusions(ws, capturedPkg ?: activePkg, screen.width(), screen.height(), statusBarH, navBarH)
-            avoidRects = avoidRes.rects
-            hideWholeOverlay = avoidRes.hideWholeOverlay
-        } else {
-            avoidRects = emptyList()
-            hideWholeOverlay = false
-        }
-        m.apply()
         updateControlButtons()
         m.invalidate()
         val cost = SystemClock.uptimeMillis() - t0

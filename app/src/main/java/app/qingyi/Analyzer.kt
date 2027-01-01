@@ -447,8 +447,18 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
     private val gapRatioHist = IntArray(4) // <0.5, 0.5~1.0, 1.0~1.8, >=1.8
     private val sessionFuzzy = SessionFuzzyIndex()
     private var lastWinEpoch = -1L
+    private var lastTopoEpoch = -1L
     private var lastActiveLayer = 0
     private var lastFocusedWinId = -1
+    private val slowDragPredictor = SlowDragPredictor()
+    private var prevShiftX = 0
+    private var lastExpectedDx = 0
+    private var lastExpectedDy = 0
+    private var lastHasExpectedMotion = false
+    private var suppressedSignRev = 0
+    private var suppressedLowConfDrift = 0
+    private var slowDragFlashbackBlocked = 0
+    private var whitelistGenPreserved = 0
     private var timeoutClears = 0
     private var staleMaskMaxMs = 0L
     private var clickableOverlapBlocks = 0
@@ -477,6 +487,11 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
         val isFuzzyAlias: Boolean = (displayKey != key)
     ) {
         var error = 0f
+        var matchScore = 0f
+        var lastDx = 0
+        var lastDy = 0
+        var signReversed = false
+        var unverifiedDriftPx = 0
         var miss = 0
         var holdSinceMs = 0L
         var suspectDrift = false
@@ -656,7 +671,9 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
         profile = IntArray(0)
         grid = null; colProfile = IntArray(0)
         shiftHistory.clear()
+        slowDragPredictor.reset()
         lastTrustedDx = 0; lastTrustedDy = 0; lastFrameTrusted = false
+        lastExpectedDx = 0; lastExpectedDy = 0; lastHasExpectedMotion = false
         layoutCache.clear()
         if (busy) {
             pendingShotRecycle = true
@@ -687,21 +704,46 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
         val motionBudget = ShiftTrack.frameBudget()
         val ovSvc = OverlayService.instance
         val winEpoch = ovSvc?.windowEpoch ?: 0L
-        val winChanged = lastWinEpoch >= 0L && winEpoch != lastWinEpoch
+        val topoEpoch = ovSvc?.topologyEpoch ?: 0L
+        val winChangeKind = ovSvc?.lastGenerationKind ?: GenerationPolicy.ChangeKind.NONE
         val winBlocked = ovSvc != null && (ovSvc.shade || ovSvc.unstable)
-        if (winChanged || winBlocked) {
+        val winChanged = lastWinEpoch >= 0L && winEpoch != lastWinEpoch
+        val topoChanged = lastTopoEpoch >= 0L && topoEpoch != lastTopoEpoch
+        val shouldClearNow = GenerationPolicy.shouldClearForGeneration(
+            prevEpoch = lastWinEpoch,
+            newEpoch = winEpoch,
+            kind = winChangeKind,
+            winBlocked = winBlocked
+        )
+        if (shouldClearNow && (winChanged || winBlocked)) {
             if (items.isNotEmpty()) {
                 val cleared = items.size
                 items = emptyList()
                 sessionFuzzy.clearAll()
-                if (winChanged) L.i("保活", "窗口代次变化($lastWinEpoch->$winEpoch)，立即清场 $cleared 块")
+                slowDragPredictor.reset()
+                if (winChanged) L.i("保活", "窗口代次变化($lastWinEpoch->$winEpoch,原因=${winChangeKind.logTag})，立即清场 $cleared 块")
+            }
+            lastWinEpoch = winEpoch
+        } else if ((winChanged || topoChanged) && winChangeKind.whitelisted) {
+            // generation 白名单：输入法 / 系统浮层 / 避让区 / 尺寸变化不得清场，保留已有译文块并同步代次
+            if (items.isNotEmpty()) {
+                if (winChanged) for (n in items) n.windowEpoch = winEpoch
+                whitelistGenPreserved++
             }
             lastWinEpoch = winEpoch
         } else if (lastWinEpoch < 0L) {
             lastWinEpoch = winEpoch
         }
-        val predDx = if (lastFrameTrusted) lastTrustedDx else 0
-        val predDy = if (lastFrameTrusted) lastTrustedDy else 0
+        lastTopoEpoch = topoEpoch
+        val (hintPredDx, hintPredDy) = if (slowDragPredictor.isActive) {
+            slowDragPredictor.predictedHint()
+        } else if (lastFrameTrusted) {
+            lastTrustedDx to lastTrustedDy
+        } else {
+            0 to 0
+        }
+        val predDx = hintPredDx
+        val predDy = hintPredDy
         val frameW = minOf(b.width, if (width > 0) width else b.width)
         val frameH = b.height
         val scrollArea = lastScrollArea
@@ -709,6 +751,7 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
 
         class Pending(val item: Item, var match: ShiftTrack.Match, val verticalDy: Int?)
         val verifiedItems = ArrayList<Item>(items.size)
+        val verifiedPrevPos = HashMap<Long, Pair<Int, Int>>(items.size)
         val observations = ArrayList<ShiftTrack.BlockObservation>(items.size)
         val pending = ArrayList<Pending>()
 
@@ -725,6 +768,8 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
         // Phase 1: 零搜索预算快路径（原位固定栏 -> 上一帧可信位移预测 -> 纵向行和快路径）
         for (n in items) {
             val r = n.box
+            val prevLeft = r.left
+            val prevTop = r.top
             n.regionId = if (scrollArea == null || scrollArea.contains(r.centerX(), r.centerY())) 1 else 0
             val visW = minOf(r.right, frameW) - maxOf(r.left, 0)
             if (r.width() <= 0 || visW < r.width() * 0.35f || r.bottom <= 0 || r.top >= frameH) {
@@ -735,14 +780,18 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
             val vDy = vTop?.let { it - r.top }
             val p = n.patch
             if (g == null || p == null) {
-                if (vDy != null && applyOffsetIfVisible(n, 0, vDy)) {
+                val oppGlobal = BlockDrawGate.isOppositeSign(0, vDy ?: 0, shiftX, shift, n.isFixed)
+                if (vDy != null && !oppGlobal && applyOffsetIfVisible(n, 0, vDy)) {
                     n.trackState = ShiftTrack.TrackState.VERIFIED
                     n.predictedFrames = 0
                     n.miss = 0; n.holdSinceMs = 0L
+                    n.matchScore = 0f; n.lastDx = 0; n.lastDy = vDy; n.signReversed = false; n.unverifiedDriftPx = 0
                     if (n.regionId == 0) { n.isFixed = true } else if (vDy == 0 && (abs(shift) >= 4 || abs(shiftX) >= 4)) { n.fixedStreak++; n.isFixed = n.fixedStreak >= 2 } else { n.fixedStreak = 0; n.isFixed = false }
                     verifiedItems.add(n)
+                    verifiedPrevPos[n.blockId] = prevLeft to prevTop
                     observations.add(ShiftTrack.BlockObservation(n.regionId, n.isFixed, 0, vDy, true))
                 } else {
+                    if (oppGlobal) { n.signReversed = true; suppressedSignRev++ }
                     if (lostErrors.size < 400) lostErrors.add(n.error)
                 }
                 continue
@@ -753,19 +802,28 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                 maxSearch = 96, frameW = frameW, frameH = frameH,
                 budget = motionBudget, allow2D = false, predDx = predDx, predDy = predDy
             )
-            if (m1.ok && m1.status == ShiftTrack.MatchStatus.VERIFIED) {
+            val m1OppGlobal = m1.ok && m1.status == ShiftTrack.MatchStatus.VERIFIED &&
+                m1.score > 3.0f &&
+                BlockDrawGate.isOppositeSign(m1.dx, m1.dy, shiftX, shift, n.isFixed)
+            if (m1.ok && m1.status == ShiftTrack.MatchStatus.VERIFIED && !m1OppGlobal) {
                 if (applyOffsetIfVisible(n, m1.dx, m1.dy)) {
                     n.trackState = ShiftTrack.TrackState.VERIFIED
                     n.predictedFrames = 0
                     n.miss = 0; n.holdSinceMs = 0L
+                    n.matchScore = m1.score; n.lastDx = m1.dx; n.lastDy = m1.dy; n.signReversed = false; n.unverifiedDriftPx = 0
                     if (n.regionId == 0) { n.isFixed = true } else if (m1.dx == 0 && m1.dy == 0 && !p.flat && (abs(shift) >= 4 || abs(shiftX) >= 4)) { n.fixedStreak++; n.isFixed = n.fixedStreak >= 2 } else { n.fixedStreak = 0; n.isFixed = false }
                     verifiedItems.add(n)
+                    verifiedPrevPos[n.blockId] = prevLeft to prevTop
                     observations.add(ShiftTrack.BlockObservation(n.regionId, n.isFixed, m1.dx, m1.dy, true))
                 } else {
                     if (lostErrors.size < 400) lostErrors.add(n.error)
                 }
             } else {
-                pending.add(Pending(n, m1, vDy))
+                if (m1OppGlobal) {
+                    n.signReversed = true
+                    suppressedSignRev++
+                }
+                pending.add(Pending(n, if (m1OppGlobal) ShiftTrack.Match(0, 0, m1.score, false, ShiftTrack.MatchStatus.MISMATCH) else m1, vDy))
             }
         }
 
@@ -793,25 +851,36 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                 )
                 val blockBudget = motionBudget.child(cap)
                 val r = n.box
+                val prevLeft = r.left
+                val prevTop = r.top
                 val m2 = ShiftTrack.track(
                     g, p, r.left, r.top, r.right, r.bottom,
                     verticalDy = entry.verticalDy, hintDx = shiftX, hintDy = shift,
                     maxSearch = 96, frameW = frameW, frameH = frameH,
                     budget = blockBudget, allow2D = true, predDx = predDx, predDy = predDy
                 )
-                if (m2.ok && m2.status == ShiftTrack.MatchStatus.VERIFIED) {
+                val m2OppGlobal = m2.ok && m2.status == ShiftTrack.MatchStatus.VERIFIED &&
+                    m2.score > 3.0f &&
+                    BlockDrawGate.isOppositeSign(m2.dx, m2.dy, shiftX, shift, n.isFixed)
+                if (m2.ok && m2.status == ShiftTrack.MatchStatus.VERIFIED && !m2OppGlobal) {
                     if (applyOffsetIfVisible(n, m2.dx, m2.dy)) {
                         n.trackState = ShiftTrack.TrackState.VERIFIED
                         n.predictedFrames = 0
                         n.miss = 0; n.holdSinceMs = 0L
+                        n.matchScore = m2.score; n.lastDx = m2.dx; n.lastDy = m2.dy; n.signReversed = false; n.unverifiedDriftPx = 0
                         if (n.regionId == 0) { n.isFixed = true } else if (m2.dx == 0 && m2.dy == 0 && !p.flat && (abs(shift) >= 4 || abs(shiftX) >= 4)) { n.fixedStreak++; n.isFixed = n.fixedStreak >= 2 } else { n.fixedStreak = 0; n.isFixed = false }
                         verifiedItems.add(n)
+                        verifiedPrevPos[n.blockId] = prevLeft to prevTop
                         observations.add(ShiftTrack.BlockObservation(n.regionId, n.isFixed, m2.dx, m2.dy, true))
                     } else {
                         if (lostErrors.size < 400) lostErrors.add(n.error)
                     }
                 } else {
-                    entry.match = m2
+                    if (m2OppGlobal) {
+                        n.signReversed = true
+                        suppressedSignRev++
+                    }
+                    entry.match = if (m2OppGlobal) ShiftTrack.Match(0, 0, m2.score, false, ShiftTrack.MatchStatus.MISMATCH) else m2
                     stillPending.add(entry)
                 }
             }
@@ -819,12 +888,50 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
             stillPending.addAll(pending)
         }
 
-        // Phase 3: 排除固定栏的区域共识 + 三态生命周期（已验证 / 最多1帧半透明预测 / 失跟立即隐藏，绝不原位滞留旧坐标）
+        // Phase 3: 排除固定栏的区域共识 + 慢拖单调防闪回 + 三态生命周期（已验证 / 单调平滑预测 / 失跟隐藏）
         val scrollCandidates = items.count { it.regionId == 1 && !it.isFixed }
         val minSupport = if (scrollCandidates >= 4) 3 else 2
-        val consensus = ShiftTrack.computeConsensusShift(observations, regionId = 1, minSupport = minSupport, tolerancePx = 16)
+        val consensusMinMove = if (slowDragPredictor.isActive) SlowDragPredictor.SLOW_DRAG_MIN_STEP_PX else 4
+        val consensus = ShiftTrack.computeConsensusShift(observations, regionId = 1, minSupport = minSupport, tolerancePx = 16, minMovePx = consensusMinMove)
+        // 用本帧权威共识/可信位移先更新慢拖预测器（确认是否为真实换向或持续慢拖）
+        val preliminaryDx = consensus?.dx ?: if (abs(shiftX) < 4) 0 else shiftX
+        val preliminaryDy = consensus?.dy ?: shift
+        val preliminaryHighConf = consensus != null || (!motionBudget.exhausted && abs(shift) < 400 && (before == 0 || verifiedItems.size * 2 >= before))
+        if (!BlockDrawGate.isSharpFrameSignFlip(prevShift, shift) && !BlockDrawGate.isSharpFrameSignFlip(prevShiftX, shiftX)) {
+            slowDragPredictor.onVerifiedMotion(preliminaryDx, preliminaryDy, preliminaryHighConf)
+        }
+
         val tracked = ArrayList<Item>(items.size)
-        tracked.addAll(verifiedItems)
+        for (n in verifiedItems) {
+            val prevPos = verifiedPrevPos[n.blockId]
+            // 1) 相对本帧共识反号：撤销错误方向移动并标记反号禁绘
+            if (consensus != null && BlockDrawGate.isOppositeSign(n.lastDx, n.lastDy, consensus.dx, consensus.dy, n.isFixed)) {
+                if (prevPos != null) n.moveTo(prevPos.first, prevPos.second)
+                n.signReversed = true
+                suppressedSignRev++
+                continue
+            }
+            // 2) 慢拖防闪回：若预测超调后单帧回拉，钳在当前单调前沿不闪回旧位置
+            if (prevPos != null && slowDragPredictor.isActive && !n.isFixed) {
+                val clamp = slowDragPredictor.clampMonotonicPosition(
+                    prevLeft = prevPos.first,
+                    prevTop = prevPos.second,
+                    candidateLeft = n.box.left,
+                    candidateTop = n.box.top,
+                    isFixed = n.isFixed
+                )
+                if (clamp.clamped) {
+                    n.moveTo(clamp.left, clamp.top)
+                    n.lastDx = clamp.left - prevPos.first
+                    n.lastDy = clamp.top - prevPos.second
+                    slowDragFlashbackBlocked++
+                    if (clamp.severeBackwardConflict) {
+                        n.suspectDrift = true
+                    }
+                }
+            }
+            tracked.add(n)
+        }
         for (entry in stillPending) {
             val n = entry.item
             val regionConsensus = if (n.regionId == 1) consensus else null
@@ -833,12 +940,25 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
             if (!n.isFixed && regionConsensus != null && g != null && p != null && !p.flat) {
                 val cs = ShiftTrack.score(g, p, n.box.left, n.box.top, regionConsensus.dx, regionConsensus.dy)
                 val consensusLimit = if (regionConsensus.supportCount >= 3) ShiftTrack.GOOD * 1.25f else ShiftTrack.GOOD
-                if (cs in 0f..consensusLimit && applyOffsetIfVisible(n, regionConsensus.dx, regionConsensus.dy)) {
-                    n.trackState = ShiftTrack.TrackState.VERIFIED
-                    n.predictedFrames = 0
-                    n.miss = 0; n.holdSinceMs = 0L
-                    tracked.add(n)
-                    continue
+                if (cs in 0f..consensusLimit) {
+                    val prevL = n.box.left; val prevT = n.box.top
+                    val clamp = slowDragPredictor.clampMonotonicPosition(
+                        prevLeft = prevL, prevTop = prevT,
+                        candidateLeft = prevL + regionConsensus.dx,
+                        candidateTop = prevT + regionConsensus.dy,
+                        isFixed = n.isFixed
+                    )
+                    val effDx = clamp.left - prevL
+                    val effDy = clamp.top - prevT
+                    if (clamp.clamped) slowDragFlashbackBlocked++
+                    if (!clamp.severeBackwardConflict && applyOffsetIfVisible(n, effDx, effDy)) {
+                        n.trackState = ShiftTrack.TrackState.VERIFIED
+                        n.predictedFrames = 0
+                        n.miss = 0; n.holdSinceMs = 0L
+                        n.matchScore = cs; n.lastDx = effDx; n.lastDy = effDy; n.signReversed = false; n.unverifiedDriftPx = 0
+                        tracked.add(n)
+                        continue
+                    }
                 }
             }
             val outcome = ShiftTrack.resolveBlockLifecycle(entry.match, n.isFixed, n.predictedFrames, regionConsensus)
@@ -848,32 +968,49 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                         n.trackState = ShiftTrack.TrackState.VERIFIED
                         n.predictedFrames = 0
                         n.miss = 0; n.holdSinceMs = 0L
+                        n.matchScore = entry.match.score; n.lastDx = outcome.dx; n.lastDy = outcome.dy; n.signReversed = false; n.unverifiedDriftPx = 0
                         tracked.add(n)
                     } else if (lostErrors.size < 400) lostErrors.add(n.error)
                 }
                 ShiftTrack.TrackState.PREDICTED -> {
                     val nowMs = SystemClock.uptimeMillis()
-                    val clipped = InheritancePolicy.canRenewKeepalive(
+                    val monoStep = slowDragPredictor.predictStep(regionConsensus?.dx, regionConsensus?.dy, n.predictedFrames)
+                    val stepDx = monoStep?.first ?: outcome.dx
+                    val stepDy = monoStep?.second ?: outcome.dy
+                    val clipped = if (monoStep != null || regionConsensus != null) InheritancePolicy.canRenewKeepalive(
                         missCount = n.miss,
                         sameWindowAndLayer = (n.windowEpoch == winEpoch && !winBlocked),
-                        displacementVerified = (regionConsensus != null || lastFrameTrusted),
+                        displacementVerified = (regionConsensus != null || lastFrameTrusted || slowDragPredictor.isActive),
                         suspectDrift = n.suspectDrift,
-                        dx = outcome.dx,
-                        dy = outcome.dy,
+                        dx = stepDx,
+                        dy = stepDy,
                         box = LineBox(n.box.left, n.box.top, n.box.right, n.box.bottom),
                         frameW = frameW,
                         frameH = frameH
-                    )
+                    ) else null
                     if (clipped != null) {
-                        n.setBoxShifted(clipped.left, clipped.top, clipped.right, clipped.bottom)
-                        n.trackState = ShiftTrack.TrackState.PREDICTED
-                        n.predictedFrames = outcome.predictedFrames
-                        if (n.holdSinceMs == 0L) n.holdSinceMs = nowMs
-                        staleMaskMaxMs = maxOf(staleMaskMaxMs, nowMs - n.holdSinceMs)
-                        n.miss++
-                        holdCount++
-                        predictedCount++
-                        tracked.add(n)
+                        val prevL = n.box.left; val prevT = n.box.top
+                        val clamp = slowDragPredictor.clampMonotonicPosition(prevL, prevT, clipped.left, clipped.top, n.isFixed)
+                        if (clamp.clamped) slowDragFlashbackBlocked++
+                        if (!clamp.severeBackwardConflict) {
+                            val clW = clipped.right - clipped.left
+                            val clH = clipped.bottom - clipped.top
+                            n.setBoxShifted(clamp.left, clamp.top, minOf(frameW, clamp.left + clW), minOf(frameH, clamp.top + clH))
+                            n.trackState = ShiftTrack.TrackState.PREDICTED
+                            n.predictedFrames = outcome.predictedFrames
+                            n.lastDx = clamp.left - prevL; n.lastDy = clamp.top - prevT
+                            n.signReversed = false
+                            n.unverifiedDriftPx += maxOf(abs(n.lastDx), abs(n.lastDy))
+                            if (n.holdSinceMs == 0L) n.holdSinceMs = nowMs
+                            staleMaskMaxMs = maxOf(staleMaskMaxMs, nowMs - n.holdSinceMs)
+                            n.miss++
+                            holdCount++
+                            predictedCount++
+                            tracked.add(n)
+                        } else {
+                            n.trackState = ShiftTrack.TrackState.LOST
+                            if (lostErrors.size < 400) lostErrors.add(n.error)
+                        }
                     } else {
                         if (n.miss >= InheritancePolicy.MAX_GRACE_MISSES) timeoutClears++
                         n.trackState = ShiftTrack.TrackState.LOST
@@ -881,11 +1018,17 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                     }
                 }
                 ShiftTrack.TrackState.LOST -> {
-                    // 改造既有 miss < 2 幽灵保活：仅对已译块在同窗同层且有可信位移支撑时随位移裁剪续命，绝不原地钉死
+                    // 改造既有 miss < 2 幽灵保活：仅对已译块在同窗同层且有单调慢拖/可信位移支撑时随位移裁剪续命，绝不原地钉死或反向闪回
                     val hasZh = translator.cache.containsKey(n.displayKey)
-                    val dispDx = regionConsensus?.dx ?: if (lastFrameTrusted) lastTrustedDx else 0
-                    val dispDy = regionConsensus?.dy ?: if (lastFrameTrusted) lastTrustedDy else 0
-                    val dispOk = (regionConsensus != null) || (lastFrameTrusted && abs(shift) < InheritancePolicy.SUSPECT_DRIFT_PX && abs(shiftX) < InheritancePolicy.SUSPECT_DRIFT_PX)
+                    val monoStep = if (!n.isFixed) slowDragPredictor.predictStep(regionConsensus?.dx, regionConsensus?.dy, n.predictedFrames) else null
+                    val dispDx = monoStep?.first ?: regionConsensus?.dx ?: if (lastFrameTrusted) lastTrustedDx else 0
+                    val dispDy = monoStep?.second ?: regionConsensus?.dy ?: if (lastFrameTrusted) lastTrustedDy else 0
+                    val freezeDuringDrag = !n.isFixed && slowDragPredictor.isActive && dispDx == 0 && dispDy == 0 && regionConsensus == null
+                    val dispOk = !freezeDuringDrag && (
+                        (regionConsensus != null) ||
+                            (monoStep != null && slowDragPredictor.isActive) ||
+                            (lastFrameTrusted && abs(shift) < InheritancePolicy.SUSPECT_DRIFT_PX && abs(shiftX) < InheritancePolicy.SUSPECT_DRIFT_PX)
+                        )
                     val clipped = if (hasZh) InheritancePolicy.canRenewKeepalive(
                         missCount = n.miss,
                         sameWindowAndLayer = (n.windowEpoch == winEpoch && !winBlocked),
@@ -898,16 +1041,29 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                         frameH = frameH
                     ) else null
                     if (clipped != null) {
-                        val nowMs = SystemClock.uptimeMillis()
-                        n.setBoxShifted(clipped.left, clipped.top, clipped.right, clipped.bottom)
-                        n.trackState = ShiftTrack.TrackState.PREDICTED
-                        n.predictedFrames++
-                        if (n.holdSinceMs == 0L) n.holdSinceMs = nowMs
-                        staleMaskMaxMs = maxOf(staleMaskMaxMs, nowMs - n.holdSinceMs)
-                        n.miss++
-                        holdCount++
-                        predictedCount++
-                        tracked.add(n)
+                        val prevL = n.box.left; val prevT = n.box.top
+                        val clamp = slowDragPredictor.clampMonotonicPosition(prevL, prevT, clipped.left, clipped.top, n.isFixed)
+                        if (clamp.clamped) slowDragFlashbackBlocked++
+                        if (!clamp.severeBackwardConflict) {
+                            val nowMs = SystemClock.uptimeMillis()
+                            val clW = clipped.right - clipped.left
+                            val clH = clipped.bottom - clipped.top
+                            n.setBoxShifted(clamp.left, clamp.top, minOf(frameW, clamp.left + clW), minOf(frameH, clamp.top + clH))
+                            n.trackState = ShiftTrack.TrackState.PREDICTED
+                            n.predictedFrames++
+                            n.lastDx = clamp.left - prevL; n.lastDy = clamp.top - prevT
+                            n.signReversed = false
+                            n.unverifiedDriftPx += maxOf(abs(n.lastDx), abs(n.lastDy))
+                            if (n.holdSinceMs == 0L) n.holdSinceMs = nowMs
+                            staleMaskMaxMs = maxOf(staleMaskMaxMs, nowMs - n.holdSinceMs)
+                            n.miss++
+                            holdCount++
+                            predictedCount++
+                            tracked.add(n)
+                        } else {
+                            n.trackState = ShiftTrack.TrackState.LOST
+                            if (lostErrors.size < 400) lostErrors.add(n.error)
+                        }
                     } else {
                         if (hasZh && n.miss >= InheritancePolicy.MAX_GRACE_MISSES) timeoutClears++
                         n.trackState = ShiftTrack.TrackState.LOST
@@ -917,13 +1073,16 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
             }
         }
 
-        // 记录逐帧可信位移门禁，供迟到 OCR 累计对齐使用
+        // 记录逐帧可信位移门禁，供迟到 OCR 累计对齐与绘制门禁使用
         val (frameDx, frameDy, frameTrusted) = when {
             consensus != null -> Triple(consensus.dx, consensus.dy, !motionBudget.exhausted)
             abs(shiftX) < 4 && !motionBudget.exhausted && abs(shift) < 400 && (before == 0 || verifiedItems.size * 2 >= before) ->
                 Triple(0, shift, true)
             else -> Triple(0, 0, false)
         }
+        lastExpectedDx = consensus?.dx ?: if (frameTrusted) frameDx else 0
+        lastExpectedDy = consensus?.dy ?: if (frameTrusted) frameDy else 0
+        lastHasExpectedMotion = (consensus != null) || (frameTrusted && (abs(frameDx) >= SlowDragPredictor.SLOW_DRAG_MIN_STEP_PX || abs(frameDy) >= SlowDragPredictor.SLOW_DRAG_MIN_STEP_PX)) || slowDragPredictor.isActive
         shiftHistory.record(ShiftTrack.FrameShiftRecord(seq, t, frameDx, frameDy, frameTrusted, motionBudget.exhausted, winEpoch))
         lastTrustedDx = frameDx
         lastTrustedDy = frameDy
@@ -937,13 +1096,19 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
             if (kept.none { overlap(it.box, n.box) }) kept.add(n)
             else if (overlapErrors.size < 400) overlapErrors.add(n.error)
         }
-        if (abs(shift) >= 300 || abs(shiftX) >= 300) {
-            // 单帧大位移：幸存旧块可能已漂移到别的行，标记为疑似漂移，停稳扫描时按原文内容复核
+        val sharpFlipY = BlockDrawGate.isSharpFrameSignFlip(prevShift, shift)
+        val sharpFlipX = BlockDrawGate.isSharpFrameSignFlip(prevShiftX, shiftX)
+        if (abs(shift) >= 300 || abs(shiftX) >= 300 || sharpFlipY || sharpFlipX) {
+            // 单帧大位移或剧烈反号振荡：幸存旧块可能已漂移到别的行，标记疑似漂移（反号时同时标记 signReversed）禁止绘制，待停稳 OCR 核验
+            if (sharpFlipY || sharpFlipX) slowDragPredictor.reset()
             var marked = 0
-            for (n in kept) if (!n.suspectDrift) { n.suspectDrift = true; marked++ }
+            for (n in kept) {
+                if (sharpFlipY || sharpFlipX) n.signReversed = true
+                if (!n.suspectDrift) { n.suspectDrift = true; marked++ }
+            }
             if (marked > 0 && System.currentTimeMillis() - driftLoggedAt > 2000) {
                 driftLoggedAt = System.currentTimeMillis()
-                L.i("跟踪", "单帧大位移 纵${shift}px 横${shiftX}px(帧seq=${seq})，标记疑似漂移旧块 ${marked} 个")
+                L.i("跟踪", "单帧大位移/反号 纵${shift}px 横${shiftX}px(帧seq=${seq},反号=${sharpFlipY || sharpFlipX})，标记疑似漂移旧块 ${marked} 个")
             }
         }
         if (abs(shift) >= 400 || abs(shift - prevShift) >= 300 || abs(shiftX) >= 400) {
@@ -951,8 +1116,9 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
             if (shiftSamples.size < 3) shiftSamples.add("seq=$seq 位移${prevShift}->${shift}px")
         }
         prevShift = shift
+        prevShiftX = shiftX
         // 滑动中 -> 停稳（连续 2 帧静止确认停稳，快速触发扫描）
-        if (abs(shift) >= 4 || abs(shiftX) >= 4) {
+        if (abs(shift) >= 4 || abs(shiftX) >= 4 || (slowDragPredictor.isActive && (abs(frameDx) >= SlowDragPredictor.SLOW_DRAG_MIN_STEP_PX || abs(frameDy) >= SlowDragPredictor.SLOW_DRAG_MIN_STEP_PX))) {
             scrolling = true
             settlePending = false
             stillFrames = 0
@@ -992,7 +1158,7 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
             val prepMs = "%.1f".format(java.util.Locale.US, prepNs / frames / 1e6)
             val trkMs = "%.1f".format(java.util.Locale.US, trackNs / frames / 1e6)
             val doneCnt = items.count { translator.cache.containsKey(it.displayKey) }
-            L.i("帧", "帧数 $frames(seq=$seq)，预处理均值 ${prepMs}ms，跟踪均值 ${trkMs}ms，最大位移 ${maxShift}px，短暂预测 $predictedCount 次，保活续命 $holdCount 次(超时清场=$timeoutClears/最长滞留=${staleMaskMaxMs}ms/挡可点击=$clickableOverlapBlocks/误拦=$falseBlockCount/$totalLockChecks/行内横切=$inlineSplitTotal/去图标v=$iconVStrippedTotal/单飞去重=${translator.duplicateSuppressedCount()})，丢失 ${lostTrack + lostOverlap} 块(失跟 $lostTrack/重叠 $lostOverlap)，现有 ${items.size} 块，已译 $doneCnt，缓存 ${translator.cache.size}，跟踪最大 ${"%.1f".format(java.util.Locale.US, maxTrackNs / 1e6)}ms，2D搜索预算触顶 $budgetStops 帧/抽样 $probeSamples 点，迟到作废(链=$dropLateChain/窗=$dropLateWindow)")
+            L.i("帧", "帧数 $frames(seq=$seq)，预处理均值 ${prepMs}ms，跟踪均值 ${trkMs}ms，最大位移 ${maxShift}px，短暂预测 $predictedCount 次，保活续命 $holdCount 次(超时清场=$timeoutClears/最长滞留=${staleMaskMaxMs}ms/挡可点击=$clickableOverlapBlocks/误拦=$falseBlockCount/$totalLockChecks/行内横切=$inlineSplitTotal/去图标v=$iconVStrippedTotal/单飞去重=${translator.duplicateSuppressedCount()}/白名单保活=$whitelistGenPreserved/禁绘反号=$suppressedSignRev/禁绘低信漂移=$suppressedLowConfDrift/防闪回=$slowDragFlashbackBlocked)，丢失 ${lostTrack + lostOverlap} 块(失跟 $lostTrack/重叠 $lostOverlap)，现有 ${items.size} 块，已译 $doneCnt，缓存 ${translator.cache.size}，跟踪最大 ${"%.1f".format(java.util.Locale.US, maxTrackNs / 1e6)}ms，2D搜索预算触顶 $budgetStops 帧/抽样 $probeSamples 点，迟到作废(链=$dropLateChain/窗=$dropLateWindow)")
             L.perf(L.drawStats(), "，渲染覆盖丢帧 ${Frames.takeOverwritten()} 次")
             if (skipShade + skipUnstable + skipPwd > 0) {
                 L.i("识别跳过", "周期内跳过扫描：通知栏=$skipShade 窗口切换=$skipUnstable 密码框=$skipPwd 繁忙=$skipBusy")
@@ -1003,6 +1169,7 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
             lostErrors.clear(); overlapErrors.clear(); abnormalShift = 0; shiftSamples.clear()
             frames = 0; lostTrack = 0; lostOverlap = 0; holdCount = 0; timeoutClears = 0; staleMaskMaxMs = 0L; prepNs = 0; trackNs = 0; maxShift = 0; since = t
             maxTrackNs = 0; budgetStops = 0; probeSamples = 0; predictedCount = 0; dropLateChain = 0; dropLateWindow = 0
+            suppressedSignRev = 0; suppressedLowConfDrift = 0; slowDragFlashbackBlocked = 0; whitelistGenPreserved = 0
             skipShade = 0; skipUnstable = 0; skipBusy = 0; skipPwd = 0
         }
         publish(); schedule()
@@ -1032,9 +1199,36 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
         }
         val sizes = tiers(items.map { it.anchorLine }, freezeForSettled = backoff.settled)
         val scale = app.getSharedPreferences("s", 0).getInt("scale", 100) / 100f
-        val labels = items.map {
+        val drawableItems = items.filter { it ->
+            val decision = BlockDrawGate.evaluate(
+                BlockDrawGate.BlockDrawState(
+                    isFixed = it.isFixed,
+                    trackState = it.trackState,
+                    matchScore = it.matchScore,
+                    rowError = it.error,
+                    blockDx = it.lastDx,
+                    blockDy = it.lastDy,
+                    expectedDx = lastExpectedDx,
+                    expectedDy = lastExpectedDy,
+                    hasExpectedMotion = lastHasExpectedMotion,
+                    suspectDrift = it.suspectDrift,
+                    signReversed = it.signReversed,
+                    unverifiedDriftPx = it.unverifiedDriftPx
+                )
+            )
+            if (!decision.shouldDraw) {
+                when (decision) {
+                    BlockDrawGate.DrawDecision.SUPPRESS_SIGN_REVERSED -> suppressedSignRev++
+                    BlockDrawGate.DrawDecision.SUPPRESS_SUSPECT_DRIFT,
+                    BlockDrawGate.DrawDecision.SUPPRESS_LOW_CONF_DRIFT -> suppressedLowConfDrift++
+                    BlockDrawGate.DrawDecision.ALLOW -> Unit
+                }
+            }
+            decision.shouldDraw
+        }
+        val labels = drawableItems.map {
             // 同一行右侧有别的文字块时不越过它
-            val next = items.filter { o -> o !== it && o.box.left >= it.box.right && o.box.top < it.box.bottom && o.box.bottom > it.box.top }.minOfOrNull { o -> o.box.left - 8 }
+            val next = drawableItems.filter { o -> o !== it && o.box.left >= it.box.right && o.box.top < it.box.bottom && o.box.bottom > it.box.top }.minOfOrNull { o -> o.box.left - 8 }
             val zh = translator.cache[it.displayKey]
             val fontSize = sizes(it.anchorLine) * scale
             val maxR = minOf(it.box.right + it.room, next ?: width)
@@ -1441,6 +1635,15 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                                         continue
                                     }
                                 }
+                                // 慢拖防闪回：迟到 OCR 若把已向前拖动的旧块往回拉，拒绝回锚保持单调前沿
+                                if (!old.isFixed && slowDragPredictor.wouldFlashBack(old.box.left, old.box.top, n.box.left, n.box.top)) {
+                                    old.miss = 0
+                                    old.holdSinceMs = 0L
+                                    slowDragFlashbackBlocked++
+                                    stability.recordTrackedKept()
+                                    blocked = true
+                                    continue
+                                }
                                 old.box.set(n.box)
                                 old.lineBoxes = n.lineBoxes // adopt fresh per-line coords
                                 old.anchorBox = LineBox(n.box.left, n.box.top, n.box.right, n.box.bottom)
@@ -1448,6 +1651,8 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                                 old.miss = 0
                                 old.holdSinceMs = 0L
                                 old.suspectDrift = false
+                                old.signReversed = false
+                                old.unverifiedDriftPx = 0
                                 stability.recordTrackedKept()
                                 blocked = true
                             }
@@ -1669,7 +1874,11 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
                         )
                     }
                 }
-                if (lag == 0) for (n in trackedNow) for (old in items) if (old.suspectDrift && Rect.intersects(old.box, n.box) && CacheKeys.losslessNormKey(old.text) == CacheKeys.losslessNormKey(n.text)) old.suspectDrift = false
+                if (lag == 0) for (n in trackedNow) for (old in items) if ((old.suspectDrift || old.signReversed) && Rect.intersects(old.box, n.box) && CacheKeys.losslessNormKey(old.text) == CacheKeys.losslessNormKey(n.text)) {
+                    old.suspectDrift = false
+                    old.signReversed = false
+                    old.unverifiedDriftPx = 0
+                }
                 if (deferStale > 0) schedule()
                 // 仅对未命中 fuzzy 别名的精确 normKey 发起翻译请求（模糊匹配不进单飞锁）
                 val toTranslate = LinkedHashMap<String, String>()
@@ -2010,7 +2219,8 @@ class Analyzer(private val app: Context, private val io: Handler, private val em
         }
         if (accDx != 0 || accDy != 0) {
             val s0 = ShiftTrack.score(g, p, r.left, r.top, 0, 0, 0.2f)
-            if (s0 in 0f..ShiftTrack.GOOD) {
+            // 仅当原位极高置信命中且明显优于累计位移处，才判为固定栏，防止慢拖迟到 OCR 弱匹配闪回旧位置
+            if (s0 in 0f..6.0f && (sAcc < 0f || s0 < sAcc - 2.0f)) {
                 it.isFixed = true
                 return true
             }

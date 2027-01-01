@@ -203,10 +203,11 @@ internal object ShiftTrack {
         observations: List<BlockObservation>,
         regionId: Int,
         minSupport: Int = 2,
-        tolerancePx: Int = 16
+        tolerancePx: Int = 16,
+        minMovePx: Int = 4
     ): ConsensusShift? {
         val moving = observations.filter {
-            it.verified && !it.isFixed && it.regionId == regionId && (abs(it.dx) >= 4 || abs(it.dy) >= 4)
+            it.verified && !it.isFixed && it.regionId == regionId && (abs(it.dx) >= minMovePx || abs(it.dy) >= minMovePx)
         }
         if (moving.size < minSupport) return null
         val dxs = moving.map { it.dx }.sorted()
@@ -370,7 +371,13 @@ internal object ShiftTrack {
     ): Match {
         val s0 = score(g, p, left, top, 0, 0, 0.2f)
         if (p.flat) return Match(0, 0, s0, s0 in 0f..GOOD, MatchStatus.FLAT)
-        if (s0 in 0f..GOOD) return Match(0, 0, s0, true, MatchStatus.VERIFIED)
+        val hasMotionHint = predDx != 0 || predDy != 0 ||
+            (verticalDy != null && verticalDy != 0) || hintDx != 0 || hintDy != 0
+        // 固定栏/完全静止块 (s0 <= 2.0f) 或无运动提示时直接零预算命中原位；
+        // 慢拖时白底微移可能出现 s0 <= GOOD，但真实位移处得分显著更低，先比对零预算快路径候选避免死粘原位。
+        if (s0 in 0f..GOOD && (!hasMotionHint || s0 <= 2.0f)) {
+            return Match(0, 0, s0, true, MatchStatus.VERIFIED)
+        }
 
         var bestScore = Float.MAX_VALUE
         var bestDx = 0
@@ -393,6 +400,12 @@ internal object ShiftTrack {
         // 2) 纵向快路径
         verticalDy?.let { verify(0, it) }
         if (hintDy != 0) verify(0, hintDy)
+        if (s0 in 0f..GOOD) {
+            if (bestScore <= GOOD && bestScore < s0 - 1.5f) {
+                return Match(bestDx, bestDy, bestScore, true, MatchStatus.VERIFIED)
+            }
+            return Match(0, 0, s0, true, MatchStatus.VERIFIED)
+        }
         if (bestScore <= GOOD) return Match(bestDx, bestDy, bestScore, true, MatchStatus.VERIFIED)
 
         // 若未启用 2D 探索，直接返回 MISMATCH，不消耗搜索预算
